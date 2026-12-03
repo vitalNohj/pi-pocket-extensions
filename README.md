@@ -1,6 +1,6 @@
 # Pi Pocket extensions
 
-This repository is the index of extensions and themes for [Pi Pocket](https://github.com/TannerMidd/pi-pocket). Each extension is a drop-in: a module that runs in the Pi Pocket server. Each theme is a folder of CSS, colors, fonts, and images that changes how the app looks (Pi Pocket 0.14.0 and newer).
+This fork publishes an index of extensions and themes for [Pi Pocket](https://github.com/TannerMidd/pi-pocket). Each extension is a drop-in: a module that runs in the Pi Pocket server. Each theme is a folder of CSS, colors, fonts, and images that changes how the app looks (Pi Pocket 0.14.0 and newer).
 
 The index does not keep the code of the extensions or the files of the themes. Each entry points to files in the author's GitHub repository, at one commit. The entry also gives the SHA-256 hash of each file. So the code that you install is the code that a maintainer read.
 
@@ -40,8 +40,8 @@ The sync runs the full validator at the Pi Pocket release in `.github/workflows/
 before it pushes, because a push with `GITHUB_TOKEN` does not start the normal push workflow.
 The job that runs extensions cannot write to the fork. The job that writes rebuilds the planned
 Git tree without running extensions. Each job extracts its tools, schemas, and push hook from
-that run's trusted fork revision before merging; candidate source is published but never used
-as executable sync or validation tooling during the run.
+that run's trusted fork revision before merging; candidate files are never used as executable
+sync or validation tooling during the run.
 
 ### Enable and check the first run
 
