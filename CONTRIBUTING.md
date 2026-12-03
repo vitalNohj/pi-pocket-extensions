@@ -18,7 +18,7 @@ For how to write a drop-in, read [Writing extensions](https://github.com/TannerM
 
 ## 2. Get the entry
 
-**The easy way:** open Pi Pocket. Go to **Menu → Extensions**, tap your drop-in, and tap **Share…**. Pi Pocket makes the entry with the sizes and hashes of the files. Then it opens the GitHub page for a new file in this repository.
+**The easy way:** open Pi Pocket. Go to **Menu → Extensions**, tap your drop-in, and tap **Share…**. Pi Pocket makes the entry with the sizes and hashes of the files. Submit that entry to this fork using [the pull request steps below](#4-open-a-pull-request).
 
 **By hand:** copy the example in the [README](README.md#an-entry). Get the size and the hash of each file:
 

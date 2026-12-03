@@ -1,0 +1,129 @@
+name: Sync upstream gallery
+
+on:
+    schedule:
+        - cron: "23 * * * *"
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+# Serialize whole syncs. The push also refuses if anything else changed main.
+concurrency:
+    group: gallery-sync-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    plan:
+        name: Plan
+        if: >-
+            github.repository == 'vitalNohj/pi-pocket-extensions' && github.ref == 'refs/heads/main' &&
+            (github.event_name == 'workflow_dispatch' || vars.GALLERY_SYNC_ENABLED == 'true')
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        outputs:
+            base: ${{ steps.plan.outputs.base }}
+            upstream: ${{ steps.plan.outputs.upstream }}
+            tree: ${{ steps.plan.outputs.tree }}
+            pocket_ref: ${{ steps.plan.outputs.pocket_ref }}
+        steps:
+            - name: Get the trusted fork revision
+              uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+              with:
+                  ref: ${{ github.sha }}
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Set up Node
+              uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+              with:
+                  node-version: 24
+                  package-manager-cache: false
+
+            - name: Plan the merge and build the index
+              id: plan
+              # Keep executable tooling outside the candidate checkout before merging source changes.
+              run: |
+                  mkdir "$RUNNER_TEMP/gallery-tools"
+                  git archive "$GITHUB_SHA" package.json scripts schema .github | tar -x -C "$RUNNER_TEMP/gallery-tools"
+                  node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" plan "$GITHUB_WORKSPACE"
+
+    validate:
+        name: Validate
+        needs: plan
+        if: needs.plan.outputs.tree != ''
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        steps:
+            - name: Get the trusted fork revision
+              uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+              with:
+                  ref: ${{ github.sha }}
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Set up Node
+              uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+              with:
+                  node-version: 24
+                  package-manager-cache: false
+
+            - name: Reproduce the planned tree
+              env:
+                  GALLERY_UPSTREAM: ${{ needs.plan.outputs.upstream }}
+                  GALLERY_TREE: ${{ needs.plan.outputs.tree }}
+              run: |
+                  mkdir "$RUNNER_TEMP/gallery-tools"
+                  git archive "$GITHUB_SHA" package.json scripts schema .github | tar -x -C "$RUNNER_TEMP/gallery-tools"
+                  node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" reproduce "$GITHUB_WORKSPACE"
+
+            - name: Get Pi Pocket at the Validate workflow baseline
+              uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+              with:
+                  repository: TannerMidd/pi-pocket
+                  ref: ${{ needs.plan.outputs.pocket_ref }}
+                  path: pi-pocket
+                  persist-credentials: false
+
+            - name: Install Pi Pocket
+              working-directory: pi-pocket
+              run: npm ci
+
+            # This runs downloaded extension code. This job has no secrets or write access.
+            - name: Check all merged entries
+              run: node "$RUNNER_TEMP/gallery-tools/scripts/validate.ts" --pocket pi-pocket --entries "$GITHUB_WORKSPACE/entries"
+
+    publish:
+        name: Publish
+        needs: [plan, validate]
+        if: >-
+            github.repository == 'vitalNohj/pi-pocket-extensions' && github.ref == 'refs/heads/main' &&
+            needs.validate.result == 'success'
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        permissions:
+            contents: write
+        steps:
+            - name: Get the trusted fork revision
+              uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+              with:
+                  ref: ${{ github.sha }}
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Set up Node
+              uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+              with:
+                  node-version: 24
+                  package-manager-cache: false
+
+            # No files or outputs from the job that ran the extensions. Rebuild on this runner.
+            - name: Verify and publish the validated tree
+              env:
+                  GALLERY_UPSTREAM: ${{ needs.plan.outputs.upstream }}
+                  GALLERY_TREE: ${{ needs.plan.outputs.tree }}
+                  GITHUB_TOKEN: ${{ github.token }}
+              run: |
+                  mkdir "$RUNNER_TEMP/gallery-tools"
+                  git archive "$GITHUB_SHA" package.json scripts schema .github | tar -x -C "$RUNNER_TEMP/gallery-tools"
+                  node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" publish "$GITHUB_WORKSPACE"

@@ -1,7 +1,7 @@
 {
     "format": 1,
-    "name": "Pi Pocket extensions",
-    "repo": "https://github.com/TannerMidd/pi-pocket-extensions",
+    "name": "Pi Pocket extensions (vitalNohj)",
+    "repo": "https://github.com/vitalNohj/pi-pocket-extensions",
     "extensions": [
         {
             "name": "agent-civilization",

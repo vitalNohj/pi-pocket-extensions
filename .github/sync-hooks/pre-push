@@ -1,0 +1,8 @@
+#!/bin/sh
+# Check the SHA advertised by receive-pack, not a separate, earlier ls-remote result.
+set -eu
+if ! read -r _ _ ref old || [ "$ref" != refs/heads/main ] || [ "$old" != "$GALLERY_EXPECTED_HEAD" ] || read -r _; then
+    printf >&2 'Refusing push: expected fork main at %s, got %s. Start a new run.\n' \
+        "$GALLERY_EXPECTED_HEAD" "${old:-no update}"
+    exit 1
+fi

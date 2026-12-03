@@ -1,6 +1,6 @@
 # Pi Pocket extensions
 
-This repository is the index of extensions and themes for [Pi Pocket](https://github.com/TannerMidd/pi-pocket). Each extension is a drop-in: a module that runs in the Pi Pocket server. Each theme is a folder of CSS, colors, fonts, and images that changes how the app looks (Pi Pocket 0.14.0 and newer).
+This fork publishes an index of extensions and themes for [Pi Pocket](https://github.com/TannerMidd/pi-pocket). Each extension is a drop-in: a module that runs in the Pi Pocket server. Each theme is a folder of CSS, colors, fonts, and images that changes how the app looks (Pi Pocket 0.14.0 and newer).
 
 The index does not keep the code of the extensions or the files of the themes. Each entry points to files in the author's GitHub repository, at one commit. The entry also gives the SHA-256 hash of each file. So the code that you install is the code that a maintainer read.
 
@@ -24,11 +24,57 @@ A theme shows with the tag **Theme**. When you install it, Pi Pocket checks the 
 A drop-in runs in the server with all the rights of the owner. It can read the owner's settings, tokens, and sessions. Lancet Guard does not see what its code does.
 
 - The checks in CI are not a security review. They make sure that the entry is valid, the hashes are correct, the module loads, and the entry tells the truth about what the module installs.
-- Before a merge, a maintainer reads all the code at the pinned commit.
+- Before a local entry merge, a maintainer reads all the code at the pinned commit. For entries synced from Tanner's gallery, this fork relies on the upstream maintainer's review.
 - The pinned commit cannot change. A new version needs a new commit and a new review.
 - Read the code before you turn on an extension. The index makes this easier, but it does not do it for you.
 
 A theme runs no code, and Pi Pocket's theme check stops it from loading files from other servers or from the app's own addresses. But CSS can hide or relabel parts of the app, approval cards too. So a maintainer reads all of a theme's CSS before a merge, and only the owner can install a theme.
+
+## Sync this fork
+
+**Sync upstream gallery** merges nonconflicting upstream changes on
+`TannerMidd/pi-pocket-extensions/main` into
+`vitalNohj/pi-pocket-extensions/main`. It keeps the fork's entries and history, and includes
+upstream removals and revocations. The merge commit includes the regenerated `index.json`.
+The sync runs the full validator at the Pi Pocket release in `.github/workflows/validate.yml`
+before it pushes, because a push with `GITHUB_TOKEN` does not start the normal push workflow.
+The job that runs extensions cannot write to the fork. The job that writes rebuilds the planned
+Git tree without running extensions. Each job extracts its tools, schemas, and push hook from
+that run's trusted fork revision before merging; candidate files are never used as executable
+sync or validation tooling during the run.
+
+### Enable and check the first run
+
+After this workflow is on the fork's `main` and activation is authorized:
+
+1. Open the [fork's Actions tab](https://github.com/vitalNohj/pi-pocket-extensions/actions).
+   If the fork has disabled workflows, click **I understand my workflows, go ahead and enable them**.
+   Select **Sync upstream gallery** and click **Enable workflow** if GitHub shows that button.
+2. Click **Run workflow**, select **main**, and click **Run workflow** again.
+3. Open the run. In **Plan**, record `Fork main`, `Upstream main`, and `Candidate tree`.
+   If the fork already contains upstream, **Validate** and **Publish** are skipped. Otherwise
+   check that both jobs passed. In a clone of the fork, run `git fetch origin main` and
+   `git show -s --format='%P %T' <published-commit>`. Replace `<published-commit>` with the ID from
+   **Publish**. Compare the two parents and tree with the three IDs from **Plan** in that order.
+   Check the fork's `index.json` for its repository URL and the expected entries.
+4. After the manual run passes, open **Settings → Secrets and variables → Actions → Variables →
+   New repository variable** in the fork. Set `GALLERY_SYNC_ENABLED` to `true` to request the
+   hourly run at minute 23 UTC. GitHub can delay or skip a scheduled run, and can disable schedules
+   on forks or inactive public repositories. Use **Run workflow** to retry or check for updates.
+
+Automatic merges permit catalog changes and conflict-free Markdown documentation only:
+`README.md`, `CONTRIBUTING.md`, and `docs/**/*.md` (excluding `AGENTS.md` and `CLAUDE.md`).
+Source, schema, workflow, and other changes require manual review, even if Git merges them
+cleanly. Unreviewed changes in upstream history remain blocked after a revert or later catalog
+update. Catalog files and supported documentation must remain regular, non-executable files.
+Merge conflicts require manual resolution; only `index.json` conflicts are rebuilt.
+The checkpoint must remain a regular file in a directory.
+
+A refused run does not publish. Read the failing job for the conflict, duplicate name,
+failed validation, unsafe file mode, or moved head. If a head moved during the run,
+start a new run. Otherwise, review the change in a normal pull request. The `.github/gallery-upstream` file
+records the last accepted upstream commit, so the sync refuses an upstream history rewrite that
+drops that commit. Do not change the checkpoint or bypass branch protections to clear a failure.
 
 ## The files
 

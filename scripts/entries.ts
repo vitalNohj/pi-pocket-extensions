@@ -3,8 +3,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { check, type Schema } from "./schema.ts";
 
-export const INDEX_NAME = "Pi Pocket extensions";
-export const INDEX_REPO = "https://github.com/TannerMidd/pi-pocket-extensions";
+export const INDEX_NAME = "Pi Pocket extensions (vitalNohj)";
+export const INDEX_REPO = "https://github.com/vitalNohj/pi-pocket-extensions";
 
 /** One file of `entries/`: its JSON, when it is JSON, and what is wrong with it. */
 export interface EntryFile {
