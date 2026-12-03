@@ -8,7 +8,7 @@ import {
     readFileSync,
     writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -89,17 +89,6 @@ function documentationPath(path: string): boolean {
     );
 }
 
-function checkPaths(paths: string, source: string) {
-    const unexpected = paths
-        .split("\0")
-        .filter((path) => path && !catalogPath(path) && !documentationPath(path));
-    if (unexpected.length > 0) {
-        throw new Error(
-            `${source} changes paths outside catalog and documentation: ${JSON.stringify([...new Set(unexpected)])}.`,
-        );
-    }
-}
-
 /** In a clean checkout at the event SHA, fetch main from both repositories and stage a candidate. */
 export function prepareSync(
     dir: string,
@@ -107,6 +96,10 @@ export function prepareSync(
     eventBase: string,
     expected?: Pick<Candidate, "upstream" | "tree">,
 ): Heads & { tree?: string } {
+    // Candidate source must never overwrite the tools used by the credentialed writer.
+    if (resolve(dir) === resolve(REPO)) {
+        throw new Error("The candidate checkout must be separate from the trusted sync tools.");
+    }
     const base = fetchHead(dir, remotes.fork);
     const upstream = fetchHead(dir, remotes.upstream);
     console.log(`Fork main: ${base}\nUpstream main: ${upstream}`);
@@ -141,22 +134,6 @@ export function prepareSync(
         return { base, upstream };
     }
 
-    // Check new history, not just the final diff: this also detects changes that were later reverted.
-    checkPaths(
-        git(
-            dir,
-            "log",
-            "--format=",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--diff-merges=first-parent",
-            `${base}..${upstream}`,
-            "--",
-        ),
-        "Upstream history",
-    );
-
     const merge = gitResult(dir, [
         "merge-tree",
         "--write-tree",
@@ -179,10 +156,15 @@ export function prepareSync(
         console.log("Only index.json conflicts. Rebuild it from the merged entries.");
     }
     const mergedTree = objectId(merged, "merged tree");
-    checkPaths(
-        git(dir, "diff", "--name-only", "-z", "--no-renames", base, mergedTree, "--"),
-        "Merged tree",
-    );
+    // The checkpoint is written below; neither it nor its parent may redirect that write.
+    const github = git(dir, "ls-tree", mergedTree, "--", ".github");
+    const checkpointFile = git(dir, "ls-tree", mergedTree, "--", CHECKPOINT);
+    if (
+        (github && !github.startsWith("040000 tree ")) ||
+        (checkpointFile && !checkpointFile.startsWith("100644 blob "))
+    ) {
+        throw new Error("The sync checkpoint must be a regular file in a directory.");
+    }
 
     for (const item of git(
         dir,
@@ -223,6 +205,7 @@ export function prepareSync(
         ],
         { stdio: "inherit" },
     );
+    mkdirSync(join(dir, ".github"), { recursive: true });
     writeFileSync(join(dir, CHECKPOINT), `${upstream}\n`);
     git(dir, "add", "--", "index.json", CHECKPOINT);
     const tree = git(dir, "write-tree").trim();
@@ -277,8 +260,8 @@ export function publishSync(
 
 function run() {
     const mode = process.argv[2];
-    if (mode !== "plan" && mode !== "reproduce" && mode !== "publish") {
-        throw new Error("Use plan, reproduce, or publish in the sync workflow.");
+    if ((mode !== "plan" && mode !== "reproduce" && mode !== "publish") || !process.argv[3]) {
+        throw new Error("Use plan, reproduce, or publish with a separate candidate checkout.");
     }
     if (process.env.GITHUB_REPOSITORY !== FORK || process.env.GITHUB_REF !== MAIN) {
         throw new Error(`The sync runs only on ${FORK} main.`);
@@ -292,7 +275,8 @@ function run() {
                   upstream: objectId(process.env.GALLERY_UPSTREAM, "planned upstream"),
                   tree: objectId(process.env.GALLERY_TREE, "planned tree"),
               };
-    const { upstream, tree } = prepareSync(REPO, REMOTES, base, expected);
+    const dir = resolve(process.argv[3]);
+    const { upstream, tree } = prepareSync(dir, REMOTES, base, expected);
 
     if (mode === "plan") {
         const output = process.env.GITHUB_OUTPUT!;
@@ -310,7 +294,7 @@ function run() {
     if (mode === "publish") {
         const token = process.env.GITHUB_TOKEN;
         if (!token) throw new Error("The publish step needs its GitHub token.");
-        publishSync(REPO, REMOTES.fork, { base, upstream, tree }, token);
+        publishSync(dir, REMOTES.fork, { base, upstream, tree }, token);
     }
 }
 

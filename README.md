@@ -32,14 +32,16 @@ A theme runs no code, and Pi Pocket's theme check stops it from loading files fr
 
 ## Sync this fork
 
-**Sync upstream gallery** merges the catalog and allowed documentation on
+**Sync upstream gallery** merges nonconflicting upstream changes on
 `TannerMidd/pi-pocket-extensions/main` into
 `vitalNohj/pi-pocket-extensions/main`. It keeps the fork's entries and history, and includes
 upstream removals and revocations. The merge commit includes the regenerated `index.json`.
 The sync runs the full validator at the Pi Pocket release in `.github/workflows/validate.yml`
 before it pushes, because a push with `GITHUB_TOKEN` does not start the normal push workflow.
 The job that runs extensions cannot write to the fork. The job that writes rebuilds the planned
-Git tree without running extensions.
+Git tree without running extensions. Each job extracts its tools, schemas, and push hook from
+that run's trusted fork revision before merging; candidate source is published but never used
+as executable sync or validation tooling during the run.
 
 ### Enable and check the first run
 
@@ -60,15 +62,14 @@ After this workflow is on the fork's `main` and activation is authorized:
    hourly run at minute 23 UTC. GitHub can delay or skip a scheduled run, and can disable schedules
    on forks or inactive public repositories. Use **Run workflow** to retry or check for updates.
 
-Automatic merges allow only `index.json`, `entries/<name>.json`, root `README.md`, root
-`CONTRIBUTING.md`, and `.md` files anywhere under `docs/`. Documentation must be regular,
-non-executable files; `AGENTS.md` and `CLAUDE.md` (case-insensitive) under `docs/` are excluded.
-Documentation-only updates are accepted. Other changes, including workflows, build scripts,
-schemas, and agent instructions, require maintainer review, even if later reverted upstream.
-Documentation conflicts require manual resolution; only `index.json` conflicts are rebuilt.
+Automatic merges include source, schemas, workflows, documentation, and catalog changes.
+This fork trusts the upstream maintainer for these changes, including tooling that future runs
+will use after publication. Catalog files and supported documentation must remain regular,
+non-executable files. Merge conflicts require manual resolution; only `index.json` conflicts
+are rebuilt. The checkpoint must remain a regular file in a directory.
 
 A refused run does not publish. Read the failing job for the conflict, duplicate name,
-failed validation, disallowed path or file mode, or moved head. If a head moved during the run,
+failed validation, unsafe file mode, or moved head. If a head moved during the run,
 start a new run. Otherwise, review the change in a normal pull request. The `.github/gallery-upstream` file
 records the last accepted upstream commit, so the sync refuses an upstream history rewrite that
 drops that commit. Do not change the checkpoint or bypass branch protections to clear a failure.

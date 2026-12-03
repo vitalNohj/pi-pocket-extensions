@@ -42,7 +42,11 @@ jobs:
 
             - name: Plan the merge and build the index
               id: plan
-              run: node scripts/sync-upstream.ts plan
+              # Keep executable tooling outside the candidate checkout before merging source changes.
+              run: |
+                  mkdir "$RUNNER_TEMP/gallery-tools"
+                  git archive "$GITHUB_SHA" package.json scripts schema .github | tar -x -C "$RUNNER_TEMP/gallery-tools"
+                  node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" plan "$GITHUB_WORKSPACE"
 
     validate:
         name: Validate
@@ -68,7 +72,10 @@ jobs:
               env:
                   GALLERY_UPSTREAM: ${{ needs.plan.outputs.upstream }}
                   GALLERY_TREE: ${{ needs.plan.outputs.tree }}
-              run: node scripts/sync-upstream.ts reproduce
+              run: |
+                  mkdir "$RUNNER_TEMP/gallery-tools"
+                  git archive "$GITHUB_SHA" package.json scripts schema .github | tar -x -C "$RUNNER_TEMP/gallery-tools"
+                  node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" reproduce "$GITHUB_WORKSPACE"
 
             - name: Get Pi Pocket at the Validate workflow baseline
               uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -84,7 +91,7 @@ jobs:
 
             # This runs downloaded extension code. This job has no secrets or write access.
             - name: Check all merged entries
-              run: node scripts/validate.ts --pocket pi-pocket
+              run: node "$RUNNER_TEMP/gallery-tools/scripts/validate.ts" --pocket pi-pocket --entries "$GITHUB_WORKSPACE/entries"
 
     publish:
         name: Publish
@@ -116,4 +123,7 @@ jobs:
                   GALLERY_UPSTREAM: ${{ needs.plan.outputs.upstream }}
                   GALLERY_TREE: ${{ needs.plan.outputs.tree }}
                   GITHUB_TOKEN: ${{ github.token }}
-              run: node scripts/sync-upstream.ts publish
+              run: |
+                  mkdir "$RUNNER_TEMP/gallery-tools"
+                  git archive "$GITHUB_SHA" package.json scripts schema .github | tar -x -C "$RUNNER_TEMP/gallery-tools"
+                  node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" publish "$GITHUB_WORKSPACE"
