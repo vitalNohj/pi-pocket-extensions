@@ -62,11 +62,13 @@ After this workflow is on the fork's `main` and activation is authorized:
    hourly run at minute 23 UTC. GitHub can delay or skip a scheduled run, and can disable schedules
    on forks or inactive public repositories. Use **Run workflow** to retry or check for updates.
 
-Automatic merges include source, schemas, workflows, documentation, and catalog changes.
-This fork trusts the upstream maintainer for these changes, including tooling that future runs
-will use after publication. Catalog files and supported documentation must remain regular,
-non-executable files. Merge conflicts require manual resolution; only `index.json` conflicts
-are rebuilt. The checkpoint must remain a regular file in a directory.
+Automatic merges permit catalog changes and conflict-free Markdown documentation only:
+`README.md`, `CONTRIBUTING.md`, and `docs/**/*.md` (excluding `AGENTS.md` and `CLAUDE.md`).
+Source, schema, workflow, and other changes require manual review, even if Git merges them
+cleanly. Unreviewed changes in upstream history remain blocked after a revert or later catalog
+update. Catalog files and supported documentation must remain regular, non-executable files.
+Merge conflicts require manual resolution; only `index.json` conflicts are rebuilt.
+The checkpoint must remain a regular file in a directory.
 
 A refused run does not publish. Read the failing job for the conflict, duplicate name,
 failed validation, unsafe file mode, or moved head. If a head moved during the run,

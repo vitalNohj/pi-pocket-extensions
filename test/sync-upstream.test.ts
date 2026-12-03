@@ -423,34 +423,40 @@ for (const path of [
     "docs/guides/script.sh",
     "AGENTS.md",
 ]) {
-    test("documentation mixed with " + path + " publishes", (t) => {
+    test("documentation mixed with " + path + " is refused", (t) => {
         const g = gallery(t);
         g.change("upstream", (dir) => {
             writeFileSync(join(dir, "README.md"), "Clean documentation update\n");
             mkdirSync(join(dir, path, ".."), { recursive: true });
             writeFileSync(join(dir, path), "Requires maintainer review\n");
         });
-        const result = publishDocumentation(g);
-        assert.equal(readFileSync(join(result, path), "utf8"), "Requires maintainer review\n");
+        // Approved scope: a clean merge is not approval for source or configuration changes.
+        const oracle = g.checkout();
+        git(oracle, "fetch", g.remotes.upstream, main);
+        git(oracle, "merge-tree", "--write-tree", "HEAD", "FETCH_HEAD");
+        refuses(g, /Upstream history changes paths outside catalog and documentation/);
+        g.change("upstream", (dir) => g.entry(dir, "later-clock"));
+        refuses(g, /Upstream history changes paths outside catalog and documentation/);
     });
 }
 
-test("non-catalog upstream workflow changes publish, including later reversions", (t) => {
+test("non-catalog upstream workflow history is refused even after a reversion", (t) => {
     const g = gallery(t);
     const workflow = ".github/workflows/validate.yml";
     g.change("upstream", (dir) => {
         mkdirSync(join(dir, ".github/workflows"), { recursive: true });
         writeFileSync(join(dir, workflow), "name: A change for maintainer review\n");
     });
-    const result = publishDocumentation(g);
-    assert.equal(readFileSync(join(result, workflow), "utf8"), "name: A change for maintainer review\n");
+    refuses(g, /Upstream history changes paths outside catalog and documentation/);
     g.change("upstream", (dir) => rmSync(join(dir, workflow)));
-    assert.throws(() => readFileSync(join(publishDocumentation(g), workflow)), { code: "ENOENT" });
+    refuses(g, /Upstream history changes paths outside catalog and documentation/);
+    g.change("upstream", (dir) => g.entry(dir, "later-clock"));
+    refuses(g, /Upstream history changes paths outside catalog and documentation/);
 });
 
-// Oracle: a clean Git merge must publish the schema and must not block a later revocation.
-// This rejects the former historical path allowlist, even when catalog validation succeeds.
-test("a conflict-free schema change does not block a later revocation", (t) => {
+// Oracle: the approved catalog/Markdown policy requires review of all source history.
+// A clean Git merge and a later safety withdrawal cannot authorize a schema change.
+test("an unreviewed schema change blocks a later revocation", (t) => {
     const g = gallery(t);
     g.change("fork", (dir) => g.entry(dir, "fork-clock"));
     const schema = { $schema: "https://json-schema.org/draft/2020-12/schema", $comment: "Upstream clarification" };
@@ -461,18 +467,12 @@ test("a conflict-free schema change does not block a later revocation", (t) => {
     const oracle = g.checkout();
     git(oracle, "fetch", g.remotes.upstream, main);
     git(oracle, "merge-tree", "--write-tree", "HEAD", "FETCH_HEAD");
-    const first = publishDocumentation(g);
-    assert.deepEqual(JSON.parse(readFileSync(join(first, "schema/entry.schema.json"), "utf8")), schema);
+    refuses(g, /Upstream history changes paths outside catalog and documentation/);
     const revoked = { commit: template.source.commit, reason: "Withdrawn upstream" };
     g.change("upstream", (dir) => g.entry(dir, "acme-clock", (entry) => {
         entry.revoked = [revoked];
     }));
-    const result = publishDocumentation(g);
-    const index = JSON.parse(readFileSync(join(result, "index.json"), "utf8"));
-    assert.deepEqual(index.extensions.map((entry: Entry) => entry.name), ["acme-clock", "fork-clock"]);
-    assert.deepEqual(index.extensions[0].revoked, [revoked]);
-    assert.deepEqual(JSON.parse(readFileSync(join(result, "schema/entry.schema.json"), "utf8")), schema);
-    assert.equal(g.plan().tree, undefined);
+    refuses(g, /Upstream history changes paths outside catalog and documentation/);
 });
 
 test("candidate source cannot replace the running sync tools", (t) => {
@@ -487,15 +487,14 @@ for (const path of [".github", ".github/gallery-upstream"]) {
             rmSync(join(dir, path), { recursive: true });
             symlinkSync("../outside-gallery", join(dir, path));
         });
-        refuses(g, /checkpoint must be a regular file in a directory/);
+        refuses(g, /Upstream history changes paths outside catalog and documentation/);
     });
 }
 
-test("removing upstream sync configuration still publishes a fresh checkpoint", (t) => {
+test("removing upstream sync configuration requires review", (t) => {
     const g = gallery(t);
-    const upstream = g.change("upstream", (dir) => rmSync(join(dir, ".github"), { recursive: true }));
-    const result = publishDocumentation(g);
-    assert.equal(readFileSync(join(result, ".github/gallery-upstream"), "utf8"), upstream + "\n");
+    g.change("upstream", (dir) => rmSync(join(dir, ".github"), { recursive: true }));
+    refuses(g, /Upstream history changes paths outside catalog and documentation/);
 });
 
 test("a JSON symlink is not a catalog file", (t) => {

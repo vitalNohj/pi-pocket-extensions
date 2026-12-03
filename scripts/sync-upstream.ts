@@ -89,6 +89,17 @@ function documentationPath(path: string): boolean {
     );
 }
 
+function checkPaths(paths: string, description: string) {
+    const disallowed = paths.split("\0").filter(
+        (path) => path && !catalogPath(path) && !documentationPath(path),
+    );
+    if (disallowed.length) {
+        throw new Error(
+            `${description} changes paths outside catalog and documentation: ${JSON.stringify(disallowed)}. Review them by hand.`,
+        );
+    }
+}
+
 /** In a clean checkout at the event SHA, fetch main from both repositories and stage a candidate. */
 export function prepareSync(
     dir: string,
@@ -134,6 +145,13 @@ export function prepareSync(
         return { base, upstream };
     }
 
+    // Inspect every unaccepted commit, not just the net diff: a revert or later catalog
+    // update must not import unreviewed source history. Include merge-commit changes.
+    checkPaths(
+        git(dir, "log", "--format=", "--name-only", "-z", "--no-renames", "-m", `${base}..${upstream}`),
+        "Upstream history",
+    );
+
     const merge = gitResult(dir, [
         "merge-tree",
         "--write-tree",
@@ -156,6 +174,10 @@ export function prepareSync(
         console.log("Only index.json conflicts. Rebuild it from the merged entries.");
     }
     const mergedTree = objectId(merged, "merged tree");
+    checkPaths(
+        git(dir, "diff", "--name-only", "-z", "--no-renames", base, mergedTree),
+        "Merged tree",
+    );
     // The checkpoint is written below; neither it nor its parent may redirect that write.
     const github = git(dir, "ls-tree", mergedTree, "--", ".github");
     const checkpointFile = git(dir, "ls-tree", mergedTree, "--", CHECKPOINT);
