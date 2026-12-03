@@ -24,11 +24,46 @@ A theme shows with the tag **Theme**. When you install it, Pi Pocket checks the 
 A drop-in runs in the server with all the rights of the owner. It can read the owner's settings, tokens, and sessions. Lancet Guard does not see what its code does.
 
 - The checks in CI are not a security review. They make sure that the entry is valid, the hashes are correct, the module loads, and the entry tells the truth about what the module installs.
-- Before a merge, a maintainer reads all the code at the pinned commit.
+- Before a local entry merge, a maintainer reads all the code at the pinned commit. For entries synced from Tanner's gallery, this fork relies on the upstream maintainer's review.
 - The pinned commit cannot change. A new version needs a new commit and a new review.
 - Read the code before you turn on an extension. The index makes this easier, but it does not do it for you.
 
 A theme runs no code, and Pi Pocket's theme check stops it from loading files from other servers or from the app's own addresses. But CSS can hide or relabel parts of the app, approval cards too. So a maintainer reads all of a theme's CSS before a merge, and only the owner can install a theme.
+
+## Sync this fork
+
+**Sync upstream gallery** merges the catalog on `TannerMidd/pi-pocket-extensions/main` into
+`vitalNohj/pi-pocket-extensions/main`. It keeps the fork's entries and history, and includes
+upstream removals and revocations. The merge commit includes the regenerated `index.json`.
+The sync runs the full validator at the Pi Pocket release in `.github/workflows/validate.yml`
+before it pushes, because a push with `GITHUB_TOKEN` does not start the normal push workflow.
+The job that runs extensions cannot write to the fork. The job that writes rebuilds the planned
+Git tree without running extensions.
+
+### Enable and check the first run
+
+After this workflow is on the fork's `main` and activation is authorized:
+
+1. Open the [fork's Actions tab](https://github.com/vitalNohj/pi-pocket-extensions/actions).
+   If the fork has disabled workflows, click **I understand my workflows, go ahead and enable them**.
+   Select **Sync upstream gallery** and click **Enable workflow** if GitHub shows that button.
+2. Click **Run workflow**, select **main**, and click **Run workflow** again.
+3. Open the run. In **Plan**, record `Fork main`, `Upstream main`, and `Candidate tree`.
+   If the fork already contains upstream, **Validate** and **Publish** are skipped. Otherwise
+   check that both jobs passed. In a clone of the fork, run `git fetch origin main` and
+   `git show -s --format='%P %T' <published-commit>`. Replace `<published-commit>` with the ID from
+   **Publish**. Compare the two parents and tree with the three IDs from **Plan** in that order.
+   Check the fork's `index.json` for its repository URL and the expected entries.
+4. After the manual run passes, open **Settings → Secrets and variables → Actions → Variables →
+   New repository variable** in the fork. Set `GALLERY_SYNC_ENABLED` to `true` to request the
+   hourly run at minute 23 UTC. GitHub can delay or skip a scheduled run, and can disable schedules
+   on forks or inactive public repositories. Use **Run workflow** to retry or check for updates.
+
+A refused run does not publish. Read the failing job for the conflicting entry, duplicate name,
+failed validation, non-catalog change, or moved head. If a head moved during the run, start a new
+run. Otherwise, review the change in a normal pull request. The `.github/gallery-upstream` file
+records the last accepted upstream commit, so the sync refuses an upstream history rewrite that
+drops that commit. Do not change the checkpoint or bypass branch protections to clear a failure.
 
 ## The files
 
