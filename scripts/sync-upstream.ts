@@ -79,11 +79,23 @@ function catalogPath(path: string): boolean {
     return path === "index.json" || ENTRY_PATH.test(path);
 }
 
+function documentationPath(path: string): boolean {
+    return (
+        path === "README.md" ||
+        path === "CONTRIBUTING.md" ||
+        (path.startsWith("docs/") &&
+            path.endsWith(".md") &&
+            !/(^|\/)(AGENTS|CLAUDE)\.md$/i.test(path))
+    );
+}
+
 function checkPaths(paths: string, source: string) {
-    const unexpected = paths.split("\0").filter((path) => path && !catalogPath(path));
+    const unexpected = paths
+        .split("\0")
+        .filter((path) => path && !catalogPath(path) && !documentationPath(path));
     if (unexpected.length > 0) {
         throw new Error(
-            `${source} changes non-catalog paths: ${JSON.stringify([...new Set(unexpected)])}.`,
+            `${source} changes paths outside catalog and documentation: ${JSON.stringify([...new Set(unexpected)])}.`,
         );
     }
 }
@@ -172,24 +184,32 @@ export function prepareSync(
         "Merged tree",
     );
 
-    // Do not check out symlinks, executables, or Git links in place of catalog data.
-    for (const item of git(dir, "ls-tree", "-rz", mergedTree, "--", "entries", "index.json").split(
-        "\0",
-    )) {
+    for (const item of git(
+        dir,
+        "ls-tree",
+        "-rz",
+        mergedTree,
+        "--",
+        "entries",
+        "index.json",
+        "README.md",
+        "CONTRIBUTING.md",
+        "docs",
+    ).split("\0")) {
         if (!item) continue;
         const tab = item.indexOf("\t");
         const path = item.slice(tab + 1);
+        if (path.startsWith("docs/") && !documentationPath(path)) continue;
         if (
             !item.startsWith("100644 blob ") ||
-            (!catalogPath(path) && path !== "entries/.gitkeep")
+            (!catalogPath(path) && !documentationPath(path) && path !== "entries/.gitkeep")
         ) {
             throw new Error(
-                `Catalog path must be a regular, non-executable file: ${JSON.stringify(path)}.`,
+                `Sync path must be a regular, non-executable file: ${JSON.stringify(path)}.`,
             );
         }
     }
 
-    // The Git object above is a tree, not a checkout of upstream code. Only catalog files differ from base.
     git(dir, "read-tree", "--reset", "-u", mergedTree);
     mkdirSync(join(dir, "entries"), { recursive: true });
     execFileSync(

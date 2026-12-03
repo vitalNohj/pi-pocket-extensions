@@ -2,7 +2,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+    chmodSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -108,6 +116,10 @@ function gallery(t: TestContext, initial = ["acme-clock"]) {
     };
     const seed = join(root, "seed");
     git(root, "init", "-q", "-b", "main", seed);
+    mkdirSync(join(seed, "docs/guides"), { recursive: true });
+    writeFileSync(join(seed, "README.md"), "Gallery overview\n");
+    writeFileSync(join(seed, "CONTRIBUTING.md"), "Contribution guide\n");
+    writeFileSync(join(seed, "docs/guides/start.md"), "Getting started\n");
     mkdirSync(join(seed, "entries"));
     mkdirSync(join(seed, ".github/workflows"), { recursive: true });
     writeFileSync(join(seed, "entries/.gitkeep"), "");
@@ -312,6 +324,112 @@ test("an index-only conflict is resolved by rebuilding the index", (t) => {
     );
 });
 
+function publishDocumentation(g: Gallery) {
+    const plan = g.plan();
+    assert.ok(plan.tree);
+    const candidate = { ...plan, tree: plan.tree };
+    const writer = g.checkout();
+    assert.deepEqual(prepareSync(writer, g.remotes, candidate.base, candidate), candidate);
+    const published = publishSync(writer, g.remotes.fork, candidate);
+    assert.equal(head(g.remotes.fork), published);
+    assert.equal(git(g.remotes.fork, "rev-parse", published + "^{tree}"), candidate.tree);
+    return g.checkout();
+}
+
+test("documentation-only edits, additions, removals, and renames publish", (t) => {
+    const g = gallery(t);
+    const upstream = g.change("upstream", (dir) => {
+        writeFileSync(join(dir, "README.md"), "Updated overview\n");
+        writeFileSync(join(dir, "CONTRIBUTING.md"), "Updated contributions\n");
+        writeFileSync(join(dir, "docs/guides/new.md"), "New guide\n");
+        git(dir, "mv", "docs/guides/start.md", "docs/guides/renamed.md");
+    });
+    let result = publishDocumentation(g);
+    assert.equal(readFileSync(join(result, "README.md"), "utf8"), "Updated overview\n");
+    assert.equal(readFileSync(join(result, "CONTRIBUTING.md"), "utf8"), "Updated contributions\n");
+    assert.equal(readFileSync(join(result, "docs/guides/new.md"), "utf8"), "New guide\n");
+    assert.equal(readFileSync(join(result, "docs/guides/renamed.md"), "utf8"), "Getting started\n");
+    assert.equal(readFileSync(join(result, ".github/gallery-upstream"), "utf8"), upstream + "\n");
+    assert.throws(() => readFileSync(join(result, "docs/guides/start.md")), { code: "ENOENT" });
+    g.change("upstream", (dir) => rmSync(join(dir, "docs/guides/new.md")));
+    result = publishDocumentation(g);
+    assert.throws(() => readFileSync(join(result, "docs/guides/new.md")), { code: "ENOENT" });
+    assert.equal(g.plan().tree, undefined);
+});
+
+for (const update of ["listing", "revocation"]) {
+    test("documentation merges with an upstream " + update, (t) => {
+        const g = gallery(t);
+        g.change("fork", (dir) => writeFileSync(join(dir, "docs/fork.md"), "Fork guide\n"));
+        const revoked = { commit: template.source.commit, reason: "Withdrawn upstream" };
+        g.change("upstream", (dir) => {
+            writeFileSync(join(dir, "README.md"), "New upstream overview\n");
+            writeFileSync(join(dir, "docs/guides/start.md"), "New upstream guide\n");
+            if (update === "listing") {
+                g.entry(dir, "new-clock");
+            } else {
+                g.entry(dir, "acme-clock", (entry) => {
+                    entry.revoked = [revoked];
+                });
+            }
+        });
+        const result = publishDocumentation(g);
+        assert.equal(readFileSync(join(result, "README.md"), "utf8"), "New upstream overview\n");
+        assert.equal(readFileSync(join(result, "docs/guides/start.md"), "utf8"), "New upstream guide\n");
+        assert.equal(readFileSync(join(result, "docs/fork.md"), "utf8"), "Fork guide\n");
+        const index = JSON.parse(readFileSync(join(result, "index.json"), "utf8")) as {
+            extensions: Entry[];
+        };
+        if (update === "listing") {
+            assert.deepEqual(index.extensions.map((entry) => entry.name), [
+                "acme-clock",
+                "new-clock",
+            ]);
+        } else assert.deepEqual(index.extensions[0].revoked, [revoked]);
+    });
+}
+
+for (const path of ["README.md", "CONTRIBUTING.md", "docs/guides/start.md"]) {
+    test("documentation conflict at " + path + " leaves main unchanged", (t) => {
+        const g = gallery(t);
+        g.change("fork", (dir) => writeFileSync(join(dir, path), "Fork edit\n"));
+        g.change("upstream", (dir) => writeFileSync(join(dir, path), "Upstream edit\n"));
+        refuses(g, /merge conflict/);
+    });
+    for (const mode of ["symlink", "executable"]) {
+        test("documentation " + mode + " at " + path + " is refused", (t) => {
+            const g = gallery(t);
+            g.change("upstream", (dir) => {
+                if (mode === "symlink") {
+                    rmSync(join(dir, path));
+                    symlinkSync("/outside-gallery", join(dir, path));
+                } else chmodSync(join(dir, path), 0o755);
+            });
+            refuses(g, /Sync path must be a regular, non-executable file/);
+        });
+    }
+}
+
+for (const path of [
+    ".github/workflows/validate.yml",
+    "schema/entry.schema.json",
+    "scripts/build-index.ts",
+    "docs/AGENTS.md",
+    "docs/guides/claude.md",
+    "docs/guides/script.sh",
+    "AGENTS.md",
+]) {
+    test("documentation mixed with " + path + " is refused", (t) => {
+        const g = gallery(t);
+        g.change("upstream", (dir) => {
+            writeFileSync(join(dir, "README.md"), "Clean documentation update\n");
+            mkdirSync(join(dir, path, ".."), { recursive: true });
+            writeFileSync(join(dir, path), "Requires maintainer review\n");
+        });
+        refuses(g, /Upstream history changes paths outside catalog and documentation/);
+    });
+}
+
 test("non-catalog upstream workflow changes stop the sync, even if later reverted", (t) => {
     const g = gallery(t);
     const workflow = ".github/workflows/validate.yml";
@@ -319,9 +437,9 @@ test("non-catalog upstream workflow changes stop the sync, even if later reverte
         mkdirSync(join(dir, ".github/workflows"), { recursive: true });
         writeFileSync(join(dir, workflow), "name: A change for maintainer review\n");
     });
-    refuses(g, /Upstream history changes non-catalog paths:.*validate\.yml/);
+    refuses(g, /Upstream history changes paths outside catalog and documentation:.*validate\.yml/);
     g.change("upstream", (dir) => rmSync(join(dir, workflow)));
-    refuses(g, /Upstream history changes non-catalog paths:.*validate\.yml/);
+    refuses(g, /Upstream history changes paths outside catalog and documentation:.*validate\.yml/);
 });
 
 test("a JSON symlink is not a catalog file", (t) => {
@@ -329,7 +447,7 @@ test("a JSON symlink is not a catalog file", (t) => {
     g.change("upstream", (dir) =>
         symlinkSync("acme-clock.json", join(dir, "entries/other-clock.json")),
     );
-    refuses(g, /Catalog path must be a regular, non-executable file: "entries\/other-clock\.json"/);
+    refuses(g, /Sync path must be a regular, non-executable file: "entries\/other-clock\.json"/);
 });
 
 test("an upstream rewind past the last sync stops the sync, even to a known commit", (t) => {

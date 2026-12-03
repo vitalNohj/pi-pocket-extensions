@@ -32,7 +32,8 @@ A theme runs no code, and Pi Pocket's theme check stops it from loading files fr
 
 ## Sync this fork
 
-**Sync upstream gallery** merges the catalog on `TannerMidd/pi-pocket-extensions/main` into
+**Sync upstream gallery** merges the catalog and allowed documentation on
+`TannerMidd/pi-pocket-extensions/main` into
 `vitalNohj/pi-pocket-extensions/main`. It keeps the fork's entries and history, and includes
 upstream removals and revocations. The merge commit includes the regenerated `index.json`.
 The sync runs the full validator at the Pi Pocket release in `.github/workflows/validate.yml`
@@ -59,9 +60,16 @@ After this workflow is on the fork's `main` and activation is authorized:
    hourly run at minute 23 UTC. GitHub can delay or skip a scheduled run, and can disable schedules
    on forks or inactive public repositories. Use **Run workflow** to retry or check for updates.
 
-A refused run does not publish. Read the failing job for the conflicting entry, duplicate name,
-failed validation, non-catalog change, or moved head. If a head moved during the run, start a new
-run. Otherwise, review the change in a normal pull request. The `.github/gallery-upstream` file
+Automatic merges allow only `index.json`, `entries/<name>.json`, root `README.md`, root
+`CONTRIBUTING.md`, and `.md` files anywhere under `docs/`. Documentation must be regular,
+non-executable files; `AGENTS.md` and `CLAUDE.md` (case-insensitive) under `docs/` are excluded.
+Documentation-only updates are accepted. Other changes, including workflows, build scripts,
+schemas, and agent instructions, require maintainer review, even if later reverted upstream.
+Documentation conflicts require manual resolution; only `index.json` conflicts are rebuilt.
+
+A refused run does not publish. Read the failing job for the conflict, duplicate name,
+failed validation, disallowed path or file mode, or moved head. If a head moved during the run,
+start a new run. Otherwise, review the change in a normal pull request. The `.github/gallery-upstream` file
 records the last accepted upstream commit, so the sync refuses an upstream history rewrite that
 drops that commit. Do not change the checkpoint or bypass branch protections to clear a failure.
 
