@@ -20,6 +20,7 @@ import type { Pull } from "../scripts/sync-github.ts";
 import {
     OVERLAY_MAX_BYTES,
     checkPullHistory,
+    checkPullPaths,
     freshValidationTimeout,
     logValidationResult,
     prepareSync,
@@ -861,6 +862,20 @@ test("a Markdown-only submission is reported without changing the fork", (t) => 
     assert.deepEqual(plan.accepted, []);
     assert.equal(plan.tree, undefined);
     assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "Gallery overview\n");
+});
+
+test("pending Markdown paths must fit the Linux checkout in bytes", () => {
+    const doc = (count: number) => `docs/${"é".repeat(count)}.md`;
+    assert.doesNotThrow(() => checkPullPaths(repo, [doc(126)]));
+    assert.throws(() => checkPullPaths(repo, [doc(127)]), {
+        reason: "scope",
+        message: /checkout path is too long/,
+    });
+    const long = `docs/${Array(18).fill("d".repeat(240)).join("/")}/guide.md`;
+    assert.throws(() => checkPullPaths(repo, [long]), {
+        reason: "scope",
+        message: /checkout path is too long/,
+    });
 });
 
 test("scope checks refuse a submission without downloading its file contents", (t) => {
