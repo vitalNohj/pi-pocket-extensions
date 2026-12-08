@@ -1112,7 +1112,7 @@ test("a private fetch can read environment-configured Git alternates", (t) => {
     });
 });
 
-test("a private fetch preserves only indexed proxy and CA configuration in order", (t) => {
+test("a private fetch keeps proxy settings and TLS peer checks in order", (t) => {
     const g = gallery(t);
     const pull = g.pull(54, (dir) => g.entry(dir, "proxy-clock"));
     const dir = g.checkout();
@@ -1120,11 +1120,15 @@ test("a private fetch preserves only indexed proxy and CA configuration in order
     const bin = mkdtempSync(join(tmpdir(), "gallery-fetch-config-"));
     t.after(() => rmSync(bin, { recursive: true, force: true }));
     const probe = join(bin, "observed-env");
+    writeFileSync(join(dir, ".git", "config"), "\n[http]\n    sslVerify\n", { flag: "a" });
     const config = [
         ["http.proxy", "https://first.example.invalid"],
         ["core.abbrev", "12"],
-        ["http.https://example.invalid/CasePath/.sslCAInfo", "/fixture/ca.pem"],
+        ["http.pinnedpubkey", "sha256//global-fixture"],
+        ["http.https://example.invalid/CasePath/.sslcainfo", "/fixture/ca.pem"],
+        ["http.https://example.invalid/CasePath/.pinnedpubkey", "sha256//url-fixture"],
         ["http.proxy", "https://second.example.invalid"],
+        ["http.extraheader", "X-Test: do not copy"],
     ];
     const names = [
         "GIT_CONFIG_COUNT",
@@ -1136,26 +1140,37 @@ test("a private fetch preserves only indexed proxy and CA configuration in order
         `#!/bin/sh\nprintf '%s\\n' ${variables} > ${JSON.stringify(probe)}\nexec ${JSON.stringify(timeout)} "$@"\n`,
         { mode: 0o700 },
     );
-    const overrides = Object.fromEntries(
-        names.map((name, i) => [name, [String(config.length), ...config.flat()][i]!]),
+    const values = [String(config.length), ...config.flat()];
+    const overrides = Object.fromEntries(names.map((name, i) => [name, values[i]!]));
+    withFixtureEnvironment(
+        {
+            ...overrides,
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            PATH: `${bin}:${process.env.PATH!}`,
+        },
+        () => {
+            const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+                open: [pull],
+                validator: fixtureValidator,
+                validate: () => true,
+            });
+            assert.deepEqual(plan.accepted, [pull]);
+            assert.deepEqual(readFileSync(probe, "utf8").split("\n"), [
+                "6",
+                "http.sslverify",
+                "true",
+                ...config[0]!,
+                ...config[2]!,
+                ...config[3]!,
+                ...config[4]!,
+                ...config[5]!,
+                "",
+                "",
+                "",
+            ]);
+        },
     );
-    withFixtureEnvironment({ ...overrides, PATH: `${bin}:${process.env.PATH!}` }, () => {
-        const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
-            open: [pull],
-            validator: fixtureValidator,
-            validate: () => true,
-        });
-        assert.deepEqual(plan.accepted, [pull]);
-        assert.deepEqual(readFileSync(probe, "utf8").split("\n"), [
-            "3",
-            ...config[0]!,
-            ...config[2]!,
-            ...config[3]!,
-            "",
-            "",
-            "",
-        ]);
-    });
 });
 
 test("a hard pack limit cannot hold back an unrelated accepted head", (t) => {

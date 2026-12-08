@@ -559,23 +559,39 @@ function checkFetchResult(result: SpawnSyncReturns<string>, packDir: string, max
     );
 }
 
-function copyFetchHttpConfig(from: NodeJS.ProcessEnv, to: NodeJS.ProcessEnv) {
-    // Keep only proxy and CA settings. Do not copy headers, repo paths, URL rewrites, or includes.
-    const supported =
-        /^http(?:\..+)?\.(proxy|proxyAuthMethod|sslCAInfo|sslCAPath|proxySSLCAInfo)$/i;
-    const count = Number(from.GIT_CONFIG_COUNT);
-    if (!Number.isSafeInteger(count)) return;
-    let kept = 0;
-    for (let i = 0; i < count; i++) {
-        const key = from[`GIT_CONFIG_KEY_${i}`];
-        const value = from[`GIT_CONFIG_VALUE_${i}`];
-        if (key === undefined || value === undefined) break;
-        if (!supported.test(key)) continue;
-        to[`GIT_CONFIG_KEY_${kept}`] = key;
-        to[`GIT_CONFIG_VALUE_${kept}`] = value;
-        kept++;
+function copyFetchHttpConfig(dir: string, to: NodeJS.ProcessEnv) {
+    // Carry the runner's proxy and TLS peer policy, not headers, client keys, or URL rewrites.
+    // Git reads the layers in order and keeps the original case of URL scopes.
+    const keys = [
+        "proxy",
+        "proxyauthmethod",
+        "proxysslcainfo",
+        "pinnedpubkey",
+        "schannelcheckrevoke",
+        "schannelusesslcainfo",
+        "sslbackend",
+        "sslcainfo",
+        "sslcapath",
+        "sslcipherlist",
+        "sslverify",
+        "sslversion",
+    ];
+    const from = { ...process.env };
+    delete from.GIT_CONFIG; // This variable overrides the config CLI, but not the fetch command.
+    const result = gitResult(
+        dir,
+        ["config", "--includes", "--null", "--get-regexp", `^http(\\..+)?\\.(${keys.join("|")})$`],
+        from,
+    );
+    if (result.status === 1 && !result.stdout && !result.stderr) return; // No matching key.
+    const entries = gitOutput(result, "config").split("\0").filter(Boolean);
+    for (const [i, record] of entries.entries()) {
+        const newline = record.indexOf("\n");
+        to[`GIT_CONFIG_KEY_${i}`] = newline === -1 ? record : record.slice(0, newline);
+        // Git represents a key without a value (such as a bare sslVerify) without a separator.
+        to[`GIT_CONFIG_VALUE_${i}`] = newline === -1 ? "true" : record.slice(newline + 1);
     }
-    if (kept) to.GIT_CONFIG_COUNT = String(kept);
+    if (entries.length) to.GIT_CONFIG_COUNT = String(entries.length);
 }
 
 function privateFetchContext(dir: string): PrivateFetch {
@@ -587,7 +603,7 @@ function privateFetchContext(dir: string): PrivateFetch {
     for (const name of Object.keys(env)) {
         if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)) delete env[name];
     }
-    copyFetchHttpConfig(process.env, env);
+    copyFetchHttpConfig(dir, env);
     const objects = git(
         dir,
         "rev-parse",
