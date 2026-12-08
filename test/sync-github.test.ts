@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listOpenPulls, reportSkips, type Skip } from "../scripts/sync-github.ts";
+import { findVerdictRun, listOpenPulls, reportSkips, type Skip } from "../scripts/sync-github.ts";
 
 const upstream = "https://api.github.com/repos/TannerMidd/pi-pocket-extensions/pulls";
 const issues = "https://api.github.com/repos/vitalNohj/pi-pocket-extensions/issues";
@@ -35,6 +35,34 @@ test("open upstream heads are paginated without sending fork credentials", async
         })),
     );
     assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("previous verdicts must come from an earlier sync on main", async (t) => {
+    const actions = "https://api.github.com/repos/vitalNohj/pi-pocket-extensions/actions";
+    t.mock.method(globalThis, "fetch", (input: string) => {
+        const url = new URL(input);
+        const endpoint = `${url.origin}${url.pathname}`;
+        if (endpoint === `${actions}/workflows/sync-upstream.yml/runs`) {
+            assert.equal(url.searchParams.get("branch"), "main");
+            assert.equal(url.searchParams.get("status"), "completed");
+            return json({
+                workflow_runs: [
+                    { id: 4, event: "workflow_dispatch" },
+                    { id: 3, event: "pull_request" },
+                    { id: 2, event: "schedule" },
+                    { id: 1, event: "workflow_dispatch" },
+                ],
+            });
+        }
+        assert.ok(
+            [`${actions}/runs/2/artifacts`, `${actions}/runs/1/artifacts`].includes(endpoint),
+        );
+        assert.equal(url.searchParams.get("name"), "gallery-validation-v1");
+        return json({
+            artifacts: [{ name: "gallery-validation-v1", expired: endpoint.includes("/2/") }],
+        });
+    });
+    assert.equal(await findVerdictRun("test-token", "4"), "1");
 });
 
 test("one issue in the fork lists current skips, closes, and reopens without duplicates", async (t) => {

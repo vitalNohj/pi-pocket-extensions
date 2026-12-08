@@ -876,3 +876,33 @@ test("reaching the validation deadline records a deferred submission", (t) => {
     assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "deferred" }]);
     assert.equal(plan.tree, undefined);
 });
+
+test("deferring an unchanged mirrored head keeps the published catalog", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(18, (dir) => g.entry(dir, "mirrored-clock"));
+    assert.ok(syncPulls(g, [pull]).tree);
+    const before = head(g.remotes.fork);
+    const plan = syncPulls(g, [pull], Date.now());
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "deferred" }]);
+    assert.equal(plan.tree, undefined);
+    assert.equal(head(g.remotes.fork), before);
+    assert.ok(forkIndex(g).some((entry) => entry.name === "mirrored-clock"));
+});
+
+test(
+    "an unchanged non-Markdown asset with a non-UTF-8 name does not block a submission",
+    { skip: process.platform === "win32" },
+    (t) => {
+        const g = gallery(t);
+        const asset = (dir: string) =>
+            Buffer.concat([
+                Buffer.from(join(dir, "docs/asset-")),
+                Buffer.from([0xff]),
+                Buffer.from(".txt"),
+            ]);
+        g.change("fork", (dir) => writeFileSync(asset(dir), "Unchanged asset\n"));
+        const pull = g.pull(19, (dir) => g.entry(dir, "independent-clock"));
+        assert.deepEqual(syncPulls(g, [pull]).accepted, [pull]);
+        assert.equal(readFileSync(asset(g.checkout()), "utf8"), "Unchanged asset\n");
+    },
+);

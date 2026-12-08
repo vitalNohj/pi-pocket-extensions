@@ -21,6 +21,9 @@ jobs:
             (github.event_name == 'workflow_dispatch' || vars.GALLERY_SYNC_ENABLED == 'true')
         runs-on: ubuntu-latest
         timeout-minutes: 30
+        permissions:
+            contents: read
+            actions: read
         outputs:
             upstream: ${{ steps.plan.outputs.upstream }}
             pulls: ${{ steps.plan.outputs.pulls }}
@@ -44,10 +47,23 @@ jobs:
 
             - name: Pin main and the open pull request heads
               id: plan
+              env:
+                  GITHUB_TOKEN: ${{ github.token }}
               run: |
                   mkdir "$RUNNER_TEMP/gallery-tools"
                   git -C "$GITHUB_WORKSPACE/candidate" archive "$GITHUB_SHA" package.json scripts schema .github | tar -x -C "$RUNNER_TEMP/gallery-tools"
                   node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" plan "$GITHUB_WORKSPACE/candidate"
+
+            # Do not use a shared Actions cache for results that could authorize publication.
+            - name: Restore verdicts from a previous run of this workflow
+              if: steps.plan.outputs.verdict_run != ''
+              continue-on-error: true
+              uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+              with:
+                  name: ${{ steps.plan.outputs.verdict_artifact }}
+                  path: ${{ runner.temp }}/gallery-verdicts
+                  github-token: ${{ github.token }}
+                  run-id: ${{ steps.plan.outputs.verdict_run }}
 
             - name: Get Pi Pocket at the Validate workflow baseline
               if: steps.plan.outputs.work == 'true'
@@ -79,6 +95,18 @@ jobs:
               run: >-
                   node "$RUNNER_TEMP/gallery-tools/scripts/sync-upstream.ts" validate
                   "$GITHUB_WORKSPACE/candidate" "$GITHUB_WORKSPACE/pi-pocket"
+                  "$RUNNER_TEMP/gallery-verdicts/verdicts.json"
+
+            - name: Save verdicts for the next sync
+              if: steps.plan.outputs.work == 'true'
+              continue-on-error: true
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              with:
+                  name: ${{ steps.plan.outputs.verdict_artifact }}
+                  path: ${{ runner.temp }}/gallery-verdicts/verdicts.json
+                  if-no-files-found: error
+                  retention-days: 7
+                  overwrite: true
 
     publish:
         name: Publish

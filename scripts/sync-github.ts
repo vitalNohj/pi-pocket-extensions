@@ -1,3 +1,5 @@
+import { VERDICT_ARTIFACT } from "./sync-verdicts.ts";
+
 const API = "https://api.github.com";
 export const FORK = "vitalNohj/pi-pocket-extensions";
 export const UPSTREAM = "TannerMidd/pi-pocket-extensions";
@@ -9,6 +11,8 @@ export const SKIP_REASONS = {
     scope: "Changes files outside the allowed catalog and Markdown scope, or uses an unsupported path or file type.",
     overlaySize: "The rollback record would be too large. Split or reduce the change.",
     deferred: "Not checked before the run reached its validation time budget.",
+    publicationDeferred:
+        "Passed validation, but the run kept the previous catalog because validation was incomplete.",
     removal: "Removes a catalog entry. Pending changes can only add or update entries.",
     fork: "An entry name is owned by the fork. The fork keeps its entry.",
     conflict: "Does not merge cleanly with the fork or another pending change.",
@@ -91,6 +95,32 @@ export async function listOpenPulls(): Promise<Pull[]> {
     }
 }
 
+/** Only results from this workflow on the fork's main are eligible, never a shared Actions cache. */
+export async function findVerdictRun(token: string, current: string | undefined): Promise<string> {
+    const get = api(token);
+    const actions = `/repos/${FORK}/actions`;
+    const { workflow_runs } = await get<{ workflow_runs: { id: number; event: string }[] }>(
+        `${actions}/workflows/sync-upstream.yml/runs?branch=main&status=completed&per_page=5`,
+    );
+    const runs = workflow_runs.filter(
+        ({ id, event }) =>
+            Number.isSafeInteger(id) &&
+            id > 0 &&
+            String(id) !== current &&
+            (event === "schedule" || event === "workflow_dispatch"),
+    );
+    const available = await Promise.all(
+        runs.map(async ({ id }) => {
+            const { artifacts } = await get<{ artifacts: { name: string; expired: boolean }[] }>(
+                `${actions}/runs/${id}/artifacts?name=${VERDICT_ARTIFACT}`,
+            );
+            return artifacts.some(({ name, expired }) => name === VERDICT_ARTIFACT && !expired);
+        }),
+    );
+    const run = runs[available.indexOf(true)];
+    return run ? String(run.id) : "";
+}
+
 export async function reportSkips(skips: Skip[], token: string) {
     const request = api(token);
     const path = `/repos/${FORK}/issues`;
@@ -118,7 +148,7 @@ export async function reportSkips(skips: Skip[], token: string) {
     const state = skips.length ? "open" : "closed";
     const details = skips.length
         ? [
-              "These pending changes were not included in the fork's gallery:",
+              "The latest sync skipped these pending changes:",
               "",
               ...skips.map(
                   ({ number, reason }) => `- ${pullUrl(number)} — ${SKIP_REASONS[reason]}`,

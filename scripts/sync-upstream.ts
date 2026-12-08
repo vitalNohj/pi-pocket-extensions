@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import {
     FORK,
     UPSTREAM,
+    findVerdictRun,
     listOpenPulls,
     objectId,
     parsePulls,
@@ -27,6 +28,7 @@ import {
     type Pull,
     type Skip,
 } from "./sync-github.ts";
+import { VERDICT_ARTIFACT, validationMemo } from "./sync-verdicts.ts";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const REMOTES = {
@@ -191,7 +193,7 @@ function checkModes(dir: string, tree: string) {
     }
     fileId(dir, tree, CHECKPOINT);
     fileId(dir, tree, OVERLAY);
-    for (const item of gitRecords(
+    const files = gitBytes(
         dir,
         "ls-tree",
         "-rz",
@@ -202,11 +204,21 @@ function checkModes(dir: string, tree: string) {
         "README.md",
         "CONTRIBUTING.md",
         "docs",
-    )) {
-        const path = item.slice(item.indexOf("\t") + 1);
-        if (path.startsWith("docs/") && !documentationPath(path)) continue;
+    );
+    for (let start = 0; start < files.length;) {
+        const end = files.indexOf(0, start);
+        if (end === -1) throw new Error("Git returned an unterminated tree record.");
+        const item = files.subarray(start, end);
+        start = end + 1;
+        const tab = item.indexOf(9);
+        const pathBytes = item.subarray(tab + 1);
+        // The Markdown filter uses ASCII. Ignore out-of-scope docs without decoding their names.
+        const pathForScope = pathBytes.toString("latin1");
+        if (pathForScope.startsWith("docs/") && !documentationPath(pathForScope)) continue;
+        if (!isUtf8(pathBytes)) throw new Refusal("scope", "A Git path is not valid UTF-8.");
+        const path = pathBytes.toString("utf8");
         if (
-            !item.startsWith("100644 blob ") ||
+            !REGULAR_BLOB.test(item.subarray(0, tab + 1).toString("ascii")) ||
             (!catalogPath(path) && !documentationPath(path) && path !== "entries/.gitkeep")
         ) {
             throw new Refusal(
@@ -268,9 +280,9 @@ function encodeOverlay(dir: string, baseline: string, tree: string, pulls: Pull[
     return text;
 }
 
-function withoutOverlay(dir: string, base: string): string {
+function withoutOverlay(dir: string, base: string): { tree: string; mirrored: Pull[] } {
     const metadata = fileId(dir, base, OVERLAY);
-    if (!metadata) return git(dir, "rev-parse", `${base}^{tree}`).trim();
+    if (!metadata) return { tree: git(dir, "rev-parse", `${base}^{tree}`).trim(), mirrored: [] };
     const overlay = JSON.parse(gitBytes(dir, "cat-file", "blob", metadata).toString("utf8"));
     if (overlay.format !== 1 || !Array.isArray(overlay.paths))
         throw new Error("Invalid gallery overlay.");
@@ -303,7 +315,7 @@ function withoutOverlay(dir: string, base: string): string {
         }
         changes.push([path, before === null ? null : hashBlob(dir, Buffer.from(before, "base64"))]);
     }
-    return editTree(dir, base, changes);
+    return { tree: editTree(dir, base, changes), mirrored: parsePulls(overlay.pulls) };
 }
 
 function fetchHeads(dir: string, remotes: Remotes, eventBase: string, expected?: Expected) {
@@ -454,7 +466,8 @@ export function prepareSync(
     const heads = fetchHeads(dir, remotes, eventBase, expected);
     const { base, upstream, checkpoint } = heads;
     const baseTree = git(dir, "rev-parse", `${base}^{tree}`).trim();
-    const clean = withoutOverlay(dir, base);
+    const { tree: clean, mirrored } = withoutOverlay(dir, base);
+    const previouslyMirrored = new Map(mirrored.map(({ number, head }) => [number, head]));
     const newMain = !contains(dir, base, upstream);
     const baseline = newMain ? mergeMain(dir, heads, clean) : clean;
     const open = pullSync?.open ?? [];
@@ -490,6 +503,7 @@ export function prepareSync(
     };
     let tree = baseline;
     let overlay = "";
+    let holdPublication = false;
     for (const pull of open) {
         const url = pullUrl(pull.number);
         try {
@@ -498,8 +512,8 @@ export function prepareSync(
             if (!merged) continue;
             const nextOverlay = encodeOverlay(dir, baseline, merged.tree, [...accepted, pull]);
             if (pullSync && "validate" in pullSync) {
-                checkTime();
                 git(dir, "read-tree", "--reset", "-u", merged.tree);
+                checkTime();
                 if (!pullSync.validate(dir, merged.only)) {
                     throw new Refusal(
                         "validation",
@@ -515,9 +529,23 @@ export function prepareSync(
             if (!(error instanceof Refusal) || (pullSync && "replay" in pullSync)) throw error;
             console.log(`Skipped ${url}: ${error.message}`);
             skipped.push({ number: pull.number, reason: error.reason });
+            if (error.reason === "deferred" && previouslyMirrored.get(pull.number) === pull.head) {
+                holdPublication = true;
+            }
         }
     }
 
+    if (holdPublication) {
+        console.log("Keep the last published catalog: an unchanged mirrored head was deferred.");
+        for (const { number, head } of accepted) {
+            if (previouslyMirrored.get(number) !== head) {
+                skipped.push({ number, reason: "publicationDeferred" });
+            }
+        }
+        skipped.sort((a, b) => a.number - b.number);
+        accepted.length = 0;
+        return { base, upstream, ...results };
+    }
     if (tree === baseTree && !newMain) return { base, upstream, ...results };
     git(dir, "read-tree", "--reset", "-u", tree);
     mkdirSync(join(dir, "entries"), { recursive: true });
@@ -650,7 +678,7 @@ function output(values: Record<string, string>) {
 }
 
 async function run() {
-    const [mode, checkout, pocket] = process.argv.slice(2);
+    const [mode, checkout, pocket, verdictFile] = process.argv.slice(2);
     if (process.env.GITHUB_REPOSITORY !== FORK || process.env.GITHUB_REF !== MAIN) {
         throw new Error(`The sync runs only on ${FORK} main.`);
     }
@@ -670,14 +698,29 @@ async function run() {
         const workflow = readFileSync(join(REPO, ".github/workflows/validate.yml"), "utf8");
         const ref = /^ {4}POCKET_REF: (v\d+\.\d+\.\d+)[ \t]*(?:#.*)?$/m.exec(workflow)?.[1];
         if (!ref) throw new Error("Expected a pinned POCKET_REF release in validate.yml.");
+        const work =
+            !contains(dir, base, upstream) || !!fileId(dir, base, OVERLAY) || pulls.length > 0;
+        let verdictRun = "";
+        if (work && process.env.GITHUB_TOKEN) {
+            try {
+                verdictRun = await findVerdictRun(
+                    process.env.GITHUB_TOKEN,
+                    process.env.GITHUB_RUN_ID,
+                );
+            } catch (error) {
+                console.log(
+                    `Cannot look up previous validator results: ${(error as Error).message}`,
+                );
+            }
+        }
         output({
             upstream,
             pulls: JSON.stringify(pulls),
             pocket_ref: ref,
             image: VALIDATOR_IMAGE,
-            work: String(
-                !contains(dir, base, upstream) || !!fileId(dir, base, OVERLAY) || pulls.length > 0,
-            ),
+            work: String(work),
+            verdict_run: verdictRun,
+            verdict_artifact: VERDICT_ARTIFACT,
         });
         return;
     }
@@ -685,6 +728,13 @@ async function run() {
     const upstream = objectId(process.env.GALLERY_UPSTREAM, "planned upstream");
     const pulls = parsePulls(JSON.parse(process.env.GALLERY_PULLS!));
     if (mode === "validate" && pocket) {
+        const pocketDir = resolve(pocket);
+        const validator = JSON.stringify([
+            VALIDATOR_IMAGE,
+            git(pocketDir, "rev-parse", "HEAD").trim(),
+            git(dir, "ls-tree", base, "--", ".gitattributes", "package.json", "scripts", "schema"),
+        ]);
+        const memo = validationMemo(verdictFile, validator);
         const result = prepareSync(
             dir,
             REMOTES,
@@ -694,9 +744,14 @@ async function run() {
                 open: pulls,
                 deadline: Date.now() + VALIDATION_BUDGET_MS,
                 validate: (candidate, only) =>
-                    validateInContainer(candidate, resolve(pocket), only),
+                    memo.validate(
+                        git(candidate, "ls-files", "-s", "-z", "--", "entries"),
+                        only,
+                        () => validateInContainer(candidate, pocketDir, only),
+                    ),
             },
         );
+        memo.save(result.skipped!.some(({ reason }) => reason === "deferred"));
         output({
             tree: result.tree ?? "",
             accepted: JSON.stringify(result.accepted),
