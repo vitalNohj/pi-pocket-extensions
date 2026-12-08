@@ -7,6 +7,7 @@ import {
     mkdirSync,
     mkdtempSync,
     readFileSync,
+    renameSync,
     rmSync,
     symlinkSync,
     writeFileSync,
@@ -1058,6 +1059,33 @@ test("fetch cleanup leaves a separate operation's temporary pack alone", (t) => 
         assert.equal(readFileSync(sharedPack, "utf8"), "Other fetch\n");
     } finally {
         process.env.PATH = savedPath;
+    }
+});
+
+test("a private fetch does not inherit the candidate's repository paths", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(52, (dir) => g.entry(dir, "new-clock"));
+    const dir = g.checkout();
+    const gitDir = join(dir, ".git");
+    const objects = join(dir, "..", "candidate-objects");
+    renameSync(join(gitDir, "objects"), objects);
+    const overrides = { GIT_DIR: gitDir, GIT_OBJECT_DIRECTORY: objects };
+    const saved = Object.keys(overrides).map((name) => [name, process.env[name]] as const);
+    try {
+        Object.assign(process.env, overrides);
+        const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+            open: [pull],
+            validator: fixtureValidator,
+            validate: () => true,
+        });
+        assert.deepEqual(plan.accepted, [pull]);
+        assert.equal(git(dir, "rev-parse", "FETCH_HEAD"), g.start);
+        assert.equal(process.env.GIT_OBJECT_DIRECTORY, objects);
+    } finally {
+        for (const [name, value] of saved) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
     }
 });
 

@@ -121,10 +121,10 @@ function pullRefusal(error: unknown): Refusal | undefined {
     }
 }
 
-function gitResult(dir: string, args: string[], env?: NodeJS.ProcessEnv, input?: string | Buffer) {
+function gitResult(dir: string, args: string[], env = process.env, input?: string | Buffer) {
     const result = spawnSync("git", [...GIT_OPTIONS, ...args], {
         cwd: dir,
-        env: { ...process.env, ...GIT_ENV, ...env },
+        env: { ...env, ...GIT_ENV },
         input,
         encoding: "utf8",
         maxBuffer: GIT_MAX_BUFFER,
@@ -292,7 +292,7 @@ function checkModes(dir: string, tree: string) {
 function editTree(dir: string, tree: string, changes: [string, string | null][]): string {
     if (!changes.length) return git(dir, "rev-parse", `${tree}^{tree}`).trim();
     const scratch = mkdtempSync(join(tmpdir(), "gallery-index-"));
-    const env = { GIT_INDEX_FILE: join(scratch, "index") };
+    const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
     try {
         gitOutput(gitResult(dir, ["read-tree", tree], env), "read-tree");
         const input = changes
@@ -558,11 +558,21 @@ function checkFetchResult(result: SpawnSyncReturns<string>, packDir: string, max
     );
 }
 
+function privateGitEnvironment(dir: string): NodeJS.ProcessEnv {
+    const env = { ...process.env };
+    // Git lists the variables that would otherwise redirect commands to the caller's repository.
+    for (const name of git(dir, "rev-parse", "--local-env-vars").trim().split("\n")) {
+        delete env[name];
+    }
+    return env;
+}
+
 function fetchPullPack(
     dir: string,
     remote: string,
     upstream: string,
     wants: string[],
+    env: NodeJS.ProcessEnv,
     blobs = false,
     maxBytes = PULL_OBJECT_MAX_BYTES,
 ) {
@@ -571,10 +581,11 @@ function fetchPullPack(
     // alternates, and keep partial packs and FETCH_HEAD out of the shared store.
     const scratch = mkdtempSync(join(objects, "gallery-fetch-"));
     const packDir = join(scratch, "objects/pack");
+    const scratchGit = (...args: string[]) => gitOutput(gitResult(scratch, args, env), args[0]!);
     try {
-        git(dir, "init", "--bare", "--template=", "--quiet", scratch);
+        scratchGit("init", "--bare", "--object-format=sha1", "--template=", "--quiet");
         writeFileSync(join(scratch, "objects/info/alternates"), `${objects}\n`);
-        if (!blobs) git(scratch, "update-ref", "refs/heads/main", upstream);
+        if (!blobs) scratchGit("update-ref", "refs/heads/main", upstream);
         // Keep the response packed, and bound the transport and indexer process group.
         const result = spawnSync(
             "timeout",
@@ -608,7 +619,7 @@ function fetchPullPack(
             ],
             {
                 cwd: scratch,
-                env: { ...process.env, ...GIT_ENV },
+                env: { ...env, ...GIT_ENV },
                 encoding: "utf8",
                 maxBuffer: GIT_MAX_BUFFER,
             },
@@ -616,7 +627,7 @@ function fetchPullPack(
         checkFetchResult(result, packDir, maxBytes);
         const head = blobs
             ? undefined
-            : git(scratch, "rev-parse", "--verify", "FETCH_HEAD^{commit}").trim();
+            : scratchGit("rev-parse", "--verify", "FETCH_HEAD^{commit}").trim();
         adoptFetchPacks(packDir, join(objects, "pack"));
         return head;
     } finally {
@@ -635,6 +646,7 @@ function pullFetcher(
     // Charge both filtered head fetches and file fetches, but not local checks or validation.
     // The writer gets extra time to replay the validated subset on a different runner.
     let remaining = budgetMs;
+    let privateEnv: NodeJS.ProcessEnv | undefined;
     const maxFetchMs = (PULL_FETCH_SECONDS + PULL_FETCH_CLEANUP_SECONDS) * 1000;
     return (wants, blobs) => {
         if (remaining < maxFetchMs) {
@@ -642,7 +654,8 @@ function pullFetcher(
         }
         const started = clock();
         try {
-            return fetchPullPack(dir, remote, upstream, wants, blobs, maxBytes);
+            privateEnv ??= privateGitEnvironment(dir);
+            return fetchPullPack(dir, remote, upstream, wants, privateEnv, blobs, maxBytes);
         } finally {
             remaining -= clock() - started;
         }
@@ -1058,7 +1071,7 @@ export function publishSync(
     const hooks = join(REPO, ".github/sync-hooks");
     accessSync(join(hooks, "pre-push"), constants.X_OK);
     const args = ["-c", `core.hooksPath=${hooks}`];
-    const env: NodeJS.ProcessEnv = { GALLERY_EXPECTED_HEAD: base };
+    const env: NodeJS.ProcessEnv = { ...process.env, GALLERY_EXPECTED_HEAD: base };
     if (token) {
         // Scope the token to the fixed fork URL, and do not persist it or put it on the command line.
         args.push(`--config-env=http.${fork}.extraheader=GALLERY_AUTH_HEADER`);
