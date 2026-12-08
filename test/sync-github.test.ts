@@ -125,3 +125,43 @@ test("one issue in the fork lists current skips, closes, and reopens without dup
     assert.equal(current().state, "open");
     assert.deepEqual(writes, ["POST", "PATCH", "PATCH", "PATCH"]);
 });
+
+test("a large skip list fits in one issue and the report log contains the full list", async (t) => {
+    const skips: Skip[] = Array.from({ length: 800 }, (_, i) => ({
+        number: 1000 + i,
+        reason: "entryRequired",
+    }));
+    const output = t.mock.method(console, "log", () => {});
+    let body = "";
+    const fetch = t.mock.method(globalThis, "fetch", (input: string, options: RequestInit) => {
+        const url = new URL(input);
+        assert.equal(`${url.origin}${url.pathname}`, issues);
+        if (!options.method) return json([]);
+        assert.equal(options.method, "POST");
+        body = JSON.parse(options.body as string).body;
+        if (body.length > 65_536) return new Response(null, { status: 422 });
+        return json({ html_url: "https://github.com/vitalNohj/pi-pocket-extensions/issues/42" });
+    });
+    await reportSkips(skips, "test-token", "12345");
+    assert.equal(fetch.mock.callCount(), 2);
+    assert.ok(Buffer.byteLength(body) <= 65_536);
+    assert.match(body, /<!-- gallery-sync-skips -->/);
+    assert.match(
+        body,
+        /\/pull\/1000 — Changes Markdown without adding or updating a catalog entry/,
+    );
+    assert.doesNotMatch(body, /\/pull\/1799/);
+    assert.match(
+        body,
+        /https:\/\/github\.com\/vitalNohj\/pi-pocket-extensions\/actions\/runs\/12345/,
+    );
+    const lines = output.mock.calls.flatMap(({ arguments: args }) => args.join(" ").split("\n"));
+    const reported = lines.filter((line) =>
+        line.startsWith("- https://github.com/TannerMidd/pi-pocket-extensions/pull/"),
+    );
+    assert.equal(reported.length, skips.length);
+    assert.match(
+        reported.at(-1)!,
+        /\/pull\/1799 — Changes Markdown without adding or updating a catalog entry/,
+    );
+});

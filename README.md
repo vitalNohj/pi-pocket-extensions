@@ -44,7 +44,8 @@ submission it could not fetch. It still merges fetched submissions from oldest t
 An unchanged, previously published submission that waits for a fetch keeps priority over newer
 submissions that touch the same files. Official updates and unrelated files can still sync.
 It checks history, paths and file types before downloading file contents. The sync lists skipped
-submissions and their reasons in one issue in this fork. It does not write to Tanner's gallery.
+submissions and their reasons in one issue in this fork. If the list does not fit, the issue
+links to the full list in the report job. The sync does not write to Tanner's gallery.
 
 The publication includes a regenerated `index.json`. For each run, the sync removes the previous
 pending changes before it merges upstream `main` and tries the current pull request heads.

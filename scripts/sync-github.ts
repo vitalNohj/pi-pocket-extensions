@@ -5,6 +5,7 @@ export const FORK = "vitalNohj/pi-pocket-extensions";
 export const UPSTREAM = "TannerMidd/pi-pocket-extensions";
 const ISSUE_TITLE = "Upstream gallery pull requests skipped by sync";
 const ISSUE_MARKER = "<!-- gallery-sync-skips -->";
+const ISSUE_BODY_MAX_BYTES = 65_536;
 
 export type Pull = { number: number; head: string };
 export const SKIP_REASONS = {
@@ -132,7 +133,38 @@ export async function findVerdictRun(token: string, current: string | undefined)
     return run ? String(run.id) : "";
 }
 
-export async function reportSkips(skips: Skip[], token: string) {
+function skipIssueBody(skips: Skip[], runId: string | undefined): string {
+    const workflow = `https://github.com/${FORK}/actions/workflows/sync-upstream.yml`;
+    const footer = `\n\nSee the [sync workflow logs](${workflow}) for details.`;
+    if (!skips.length) {
+        return `${ISSUE_MARKER}\n\nNo open upstream pull requests are skipped by the sync now.${footer}`;
+    }
+    const header = `${ISSUE_MARKER}\n\nThe latest sync skipped these pending changes:\n\n`;
+    const rows = skips.map(
+        ({ number, reason }) => `- ${pullUrl(number)} — ${SKIP_REASONS[reason]}`,
+    );
+    const body = `${header}${rows.join("\n")}${footer}`;
+    if (Buffer.byteLength(body) <= ISSUE_BODY_MAX_BYTES) return body;
+
+    // Keep complete rows in the issue and log the complete list in the report job.
+    console.log(rows.join("\n"));
+    const run =
+        runId && /^[1-9]\d{0,19}$/.test(runId)
+            ? `https://github.com/${FORK}/actions/runs/${runId}`
+            : workflow;
+    const overflow = `\n\nOnly part of the list fits here. See all ${rows.length} skips in the report job of the [sync workflow logs](${run}).`;
+    let bytes = Buffer.byteLength(header + overflow);
+    let end = 0;
+    for (const row of rows) {
+        const size = Buffer.byteLength(row) + (end ? 1 : 0);
+        if (bytes + size > ISSUE_BODY_MAX_BYTES) break;
+        bytes += size;
+        end++;
+    }
+    return `${header}${rows.slice(0, end).join("\n")}${overflow}`;
+}
+
+export async function reportSkips(skips: Skip[], token: string, runId = process.env.GITHUB_RUN_ID) {
     const request = api(token);
     const path = `/repos/${FORK}/issues`;
     type Issue = { number: number; body: string; state: string; html_url: string };
@@ -157,22 +189,7 @@ export async function reportSkips(skips: Skip[], token: string) {
     if (!issue && !skips.length) return;
 
     const state = skips.length ? "open" : "closed";
-    const details = skips.length
-        ? [
-              "The latest sync skipped these pending changes:",
-              "",
-              ...skips.map(
-                  ({ number, reason }) => `- ${pullUrl(number)} — ${SKIP_REASONS[reason]}`,
-              ),
-          ]
-        : ["No open upstream pull requests are skipped by the sync now."];
-    const body = [
-        ISSUE_MARKER,
-        "",
-        ...details,
-        "",
-        `See the [sync workflow logs](https://github.com/${FORK}/actions/workflows/sync-upstream.yml) for details.`,
-    ].join("\n");
+    const body = skipIssueBody(skips, runId);
     if (!issue) {
         const created = await request<Issue>(path, {
             method: "POST",
