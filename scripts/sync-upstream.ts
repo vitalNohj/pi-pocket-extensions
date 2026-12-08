@@ -77,9 +77,19 @@ export type Candidate = Heads & { tree: string };
 type Expected = { upstream: string; tree?: string };
 type Validation = (dir: string, only?: string[]) => ValidationResult;
 type FetchObjects = (wants: string[], blobs?: boolean) => void;
-type PullSync = { open: Pull[]; validator: string; fetchBudgetMs?: number } & (
-    { validate: Validation } | { replay: true }
-);
+type PullSync = {
+    open: Pull[];
+    validator: string;
+    fetchBudgetMs?: number;
+    fetchClock?: () => number;
+    fetchCursor?: number;
+} & ({ validate: Validation } | { replay: true });
+type SyncResult = Heads & {
+    tree?: string;
+    accepted?: Pull[];
+    skipped?: Skip[];
+    fetchCursor?: number;
+};
 type OverlayHeader = { format: 1; pulls: Pull[]; validator?: string; deleted?: string[] };
 // Store the exact preimage, not just its object ID: a merged Markdown blob may not be in history.
 type OverlayPath = { path: string; before: string | null; after: string | null };
@@ -90,6 +100,13 @@ class Refusal extends Error {
     constructor(reason: Skip["reason"], detail: string) {
         super(detail);
         this.reason = reason;
+    }
+}
+
+function pullRefusal(error: unknown): Refusal | undefined {
+    if (error instanceof Refusal) return error;
+    if ((error as NodeJS.ErrnoException)?.code === "ENOBUFS") {
+        return new Refusal("gitLimit", "Git output exceeds the size limit for automatic review.");
     }
 }
 
@@ -536,7 +553,12 @@ function fetchPullPack(dir: string, remote: string, wants: string[], blobs = fal
     );
 }
 
-function pullFetcher(dir: string, remote: string, budgetMs: number): FetchObjects {
+function pullFetcher(
+    dir: string,
+    remote: string,
+    budgetMs: number,
+    clock = () => performance.now(),
+): FetchObjects {
     // Charge both filtered head fetches and file fetches, but not local checks or validation.
     // The writer gets extra time to replay the validated subset on a different runner.
     let remaining = budgetMs;
@@ -545,11 +567,11 @@ function pullFetcher(dir: string, remote: string, budgetMs: number): FetchObject
         if (remaining < maxFetchMs) {
             throw new Refusal("fetchDeferred", "The run reached its Git fetch time budget.");
         }
-        const started = performance.now();
+        const started = clock();
         try {
             fetchPullPack(dir, remote, wants, blobs);
         } finally {
-            remaining -= performance.now() - started;
+            remaining -= clock() - started;
         }
     };
 }
@@ -606,10 +628,9 @@ function revocationRecords(dir: string, tree: string, path: string): Map<string,
     }
 }
 
-function mergePull(
+function inspectPull(
     dir: string,
     fetchObjects: FetchObjects,
-    tree: string,
     upstream: string,
     head: string,
     forkEntries: Set<string>,
@@ -649,6 +670,10 @@ function mergePull(
             throw new Refusal("fetch", "The upstream pack did not contain the requested files.");
         }
     }
+    return ancestor;
+}
+
+function mergePull(dir: string, tree: string, head: string, ancestor: string) {
     const merged = mergeTree(dir, tree, head, ancestor);
     const changes = changedPaths(dir, tree, merged);
     checkPaths(changes, "Merged pull request");
@@ -679,7 +704,7 @@ export function prepareSync(
     eventBase: string,
     expected?: Expected,
     pullSync?: PullSync,
-): Heads & { tree?: string; accepted?: Pull[]; skipped?: Skip[] } {
+): SyncResult {
     const heads = fetchHeads(dir, remotes, eventBase, expected);
     const { base, upstream, checkpoint } = heads;
     const baseTree = git(dir, "rev-parse", `${base}^{tree}`).trim();
@@ -692,7 +717,7 @@ export function prepareSync(
     const previouslyMirrored = new Map(mirrored.map(({ number, head }) => [number, head]));
     const newMain = !contains(dir, base, upstream);
     const baseline = newMain ? mergeMain(dir, heads, clean) : clean;
-    const open = pullSync?.open ?? [];
+    const open = [...(pullSync?.open ?? [])].sort((a, b) => a.number - b.number);
     const plannedHeads = new Map(open.map(({ number, head }) => [number, head]));
     // A deferred recheck must not hold official updates, closures, or changed heads back.
     const canHold =
@@ -702,10 +727,13 @@ export function prepareSync(
         remotes.upstream,
         pullSync?.fetchBudgetMs ??
             (pullSync && "replay" in pullSync ? PUBLISH_FETCH_BUDGET_MS : VALIDATE_FETCH_BUDGET_MS),
+        pullSync?.fetchClock,
     );
     const accepted: Pull[] = [];
     const skipped: Skip[] = [];
-    const results = pullSync ? { accepted, skipped } : {};
+    const results: Pick<SyncResult, "accepted" | "skipped" | "fetchCursor"> = pullSync
+        ? { accepted, skipped }
+        : {};
     if (baseline === baseTree && !newMain && !open.length) {
         return { base, upstream, ...results };
     }
@@ -724,6 +752,32 @@ export function prepareSync(
     );
     const keepDeleted = [...deleted].filter((path) => !treeRecord(dir, baseline, path)).sort();
     const forkDeletes = new Set(keepDeleted);
+    // Rotate only the fetch queue. Resolve merge conflicts in the original pull-number order.
+    const cursor = pullSync?.fetchCursor ?? 0;
+    const start = Math.max(
+        0,
+        open.findIndex(({ number }) => number >= cursor),
+    );
+    const prepared = new Map<number, string | Refusal>();
+    for (const pull of [...open.slice(start), ...open.slice(0, start)]) {
+        try {
+            fetchPullHead(dir, fetchObjects, pull);
+            const ancestor = inspectPull(
+                dir,
+                fetchObjects,
+                upstream,
+                pull.head,
+                forkEntries,
+                forkDeletes,
+            );
+            if (ancestor) prepared.set(pull.number, ancestor);
+        } catch (error) {
+            const refusal = pullRefusal(error);
+            if (!refusal || (pullSync && "replay" in pullSync)) throw error;
+            prepared.set(pull.number, refusal);
+            if (refusal.reason === "fetchDeferred") results.fetchCursor ??= pull.number;
+        }
+    }
     const header = (pulls: Pull[]): OverlayHeader => ({
         format: 1,
         pulls,
@@ -735,18 +789,12 @@ export function prepareSync(
     let overlaySize = 0;
     let holdPublication = false;
     for (const pull of open) {
+        const item = prepared.get(pull.number);
+        if (!item) continue;
         const url = pullUrl(pull.number);
         try {
-            fetchPullHead(dir, fetchObjects, pull);
-            const merged = mergePull(
-                dir,
-                fetchObjects,
-                tree,
-                upstream,
-                pull.head,
-                forkEntries,
-                forkDeletes,
-            );
+            if (item instanceof Refusal) throw item;
+            const merged = mergePull(dir, tree, pull.head, item);
             if (!merged) continue;
             const delta = overlayDelta(
                 dir,
@@ -796,13 +844,7 @@ export function prepareSync(
             accepted.push(pull);
             console.log(`Accepted ${url} at ${pull.head}.`);
         } catch (error) {
-            let refusal = error instanceof Refusal ? error : undefined;
-            if (!refusal && (error as NodeJS.ErrnoException)?.code === "ENOBUFS") {
-                refusal = new Refusal(
-                    "gitLimit",
-                    "Git output exceeds the size limit for automatic review.",
-                );
-            }
+            const refusal = pullRefusal(error);
             if (!refusal || (pullSync && "replay" in pullSync)) throw error;
             console.log(`Skipped ${url}: ${refusal.message}`);
             skipped.push({ number: pull.number, reason: refusal.reason });
@@ -908,6 +950,21 @@ export function freshValidationTimeout(only: string[] | undefined, remaining: nu
     return remaining >= timeout + CONTAINER_CLEANUP_MS + reserve ? timeout : undefined;
 }
 
+export function logValidationResult(
+    result: Pick<SpawnSyncReturns<string>, "stdout" | "stderr" | "error">,
+) {
+    // Write both markers and all diagnostics to one stream so the runner reads them in order.
+    const marker = randomUUID();
+    const parts = [
+        `::stop-commands::${marker}`,
+        result.stdout,
+        result.stderr,
+        result.error?.message,
+        `::${marker}::`,
+    ];
+    process.stdout.write(`${parts.filter(Boolean).join("\n")}\n`);
+}
+
 function validateInContainer(
     dir: string,
     pocket: string,
@@ -960,13 +1017,7 @@ function validateInContainer(
     if (result.error) {
         spawnSync("docker", ["rm", "-f", name], { stdio: "ignore", timeout: CONTAINER_CLEANUP_MS });
     }
-    // Extension output is diagnostic text, not GitHub Actions workflow commands.
-    const marker = randomUUID();
-    console.log(`::stop-commands::${marker}`);
-    console.log(result.stdout);
-    if (result.stderr) console.error(result.stderr);
-    if (result.error) console.error(result.error.message);
-    console.log(`::${marker}::`);
+    logValidationResult(result);
     const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
     if (result.status === 125 || (result.error && code !== "ETIMEDOUT" && code !== "ENOBUFS")) {
         throw new Error("The validation container could not run.");
@@ -1063,6 +1114,7 @@ async function run() {
             {
                 open: pulls,
                 validator,
+                fetchCursor: memo.fetchCursor,
                 validate: (candidate, only) =>
                     memo.validate(
                         git(candidate, "ls-files", "-s", "-z", "--", "entries"),
@@ -1086,6 +1138,7 @@ async function run() {
                 ({ reason }) =>
                     reason === "deferred" || reason === "retained" || reason === "fetchDeferred",
             ),
+            result.fetchCursor,
         );
         output({
             tree: result.tree ?? "",

@@ -38,9 +38,10 @@ A theme runs no code, and Pi Pocket's theme check stops it from loading files fr
 upstream removals and revocations. It also tries open pull requests against upstream `main`
 from oldest to newest. A pull request can add or update entries and carry conflict-free Markdown.
 The fork keeps its own entry if the names clash. The sync limits each Git fetch and the total
-fetch time for open submissions. It checks a submission's history, paths and file types before
-downloading its file contents. The sync lists skipped submissions and their reasons in one
-issue in this fork. It does not write to Tanner's gallery.
+fetch time for open submissions. If it reaches the limit, the next run starts with the first
+submission it could not fetch. It still merges fetched submissions from oldest to newest.
+It checks history, paths and file types before downloading file contents. The sync lists skipped
+submissions and their reasons in one issue in this fork. It does not write to Tanner's gallery.
 
 The publication includes a regenerated `index.json`. For each run, the sync removes the previous
 pending changes before it merges upstream `main` and tries the current pull request heads.

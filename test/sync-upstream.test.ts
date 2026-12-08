@@ -20,6 +20,7 @@ import {
     OVERLAY_MAX_BYTES,
     checkPullHistory,
     freshValidationTimeout,
+    logValidationResult,
     prepareSync,
     publishSync,
 } from "../scripts/sync-upstream.ts";
@@ -852,6 +853,73 @@ test("the shared fetch budget defers open submissions but still builds official 
     assert.ok(git(dir, "ls-tree", plan.tree, "entries/official-clock.json"));
     assert.equal(git(dir, "ls-tree", plan.tree, "entries/first-clock.json"), "");
     assert.equal(git(dir, "for-each-ref", "refs/gallery-pulls"), "");
+});
+
+test("the fetch queue resumes at its cursor without changing merge order", (t) => {
+    const g = gallery(t);
+    const first = g.pull(33, (dir) => {
+        g.entry(dir, "first-clock");
+        writeFileSync(join(dir, "README.md"), "First edition\n");
+    });
+    const second = g.pull(34, (dir) => {
+        g.entry(dir, "second-clock");
+        writeFileSync(join(dir, "README.md"), "Second edition\n");
+    });
+    const attempt = (fetchBudgetMs: number, fetchCursor?: number) => {
+        const dir = g.checkout();
+        let time = 0;
+        return prepareSync(dir, g.remotes, head(dir), undefined, {
+            open: [first, second],
+            validator: fixtureValidator,
+            fetchBudgetMs,
+            fetchCursor,
+            fetchClock: () => (time += 5000),
+            validate: () => true,
+        });
+    };
+    const initial = attempt(30_000);
+    assert.deepEqual(initial.accepted, [first]);
+    assert.deepEqual(initial.skipped, [{ number: second.number, reason: "fetchDeferred" }]);
+    assert.equal(initial.fetchCursor, second.number);
+
+    const resumed = attempt(30_000, initial.fetchCursor);
+    assert.deepEqual(resumed.accepted, [second]);
+    assert.deepEqual(resumed.skipped, [{ number: first.number, reason: "fetchDeferred" }]);
+    assert.equal(resumed.fetchCursor, first.number);
+
+    const complete = attempt(120_000, second.number);
+    assert.deepEqual(complete.accepted, [first]);
+    assert.deepEqual(complete.skipped, [{ number: second.number, reason: "conflict" }]);
+    assert.equal(complete.fetchCursor, undefined);
+});
+
+test("validation logs keep every diagnostic between the markers on one stream", (t) => {
+    const out = t.mock.method(process.stdout, "write", () => true);
+    const err = t.mock.method(process.stderr, "write", () => true);
+    try {
+        logValidationResult({
+            stdout: "Validation output\n",
+            stderr: "Validation diagnostic\n",
+            error: new Error("Validation stopped"),
+        });
+    } finally {
+        out.mock.restore();
+        err.mock.restore();
+    }
+    assert.equal(err.mock.calls.length, 0);
+    const lines = out.mock.calls
+        .map((call) => String(call.arguments[0]))
+        .join("")
+        .trimEnd()
+        .split("\n");
+    const marker = /^::stop-commands::([a-f0-9-]+)$/.exec(lines[0]!)?.[1];
+    assert.ok(marker);
+    assert.deepEqual(lines.slice(1).filter(Boolean), [
+        "Validation output",
+        "Validation diagnostic",
+        "Validation stopped",
+        `::${marker}::`,
+    ]);
 });
 
 test("a load-test failure skips only the failed pull request", (t) => {
