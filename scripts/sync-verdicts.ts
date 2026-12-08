@@ -4,30 +4,50 @@ import { dirname } from "node:path";
 
 export const VERDICT_ARTIFACT = "gallery-validation-v2";
 export const VERDICT_MAX_AGE_MS = 24 * 60 * 60_000;
-const MAX_VERDICT_BYTES = 1024 * 1024;
+const MAX_STATE_BYTES = 4 * 1024 * 1024;
 export type ValidationResult = boolean | "deferred";
+export type FetchPriority = { number: number; head: string; paths: string[] };
 type Verdict = { passed: boolean; checkedAt: number };
+
+function readPriorities(value: unknown): FetchPriority[] {
+    if (!Array.isArray(value)) return [];
+    return value.filter(
+        (item) =>
+            Number.isSafeInteger(item?.number) &&
+            item.number > 0 &&
+            typeof item.head === "string" &&
+            /^[0-9a-f]{40}$/.test(item.head) &&
+            Array.isArray(item.paths) &&
+            item.paths.every((path: unknown) => typeof path === "string" && !path.includes("\0")),
+    );
+}
 
 /** Reuse only results for the same validator, dependency commit, entry blobs and selection. */
 export function validationMemo(file: string | undefined, validator: string, now = Date.now) {
     const cached = new Map<string, Verdict>();
     let fetchCursor: number | undefined;
+    let fetchPriorities: FetchPriority[] = [];
     const fresh = ({ checkedAt }: Verdict) => {
         const age = now() - checkedAt;
         return age >= 0 && age < VERDICT_MAX_AGE_MS;
     };
     if (file) {
         try {
-            if (statSync(file).size > MAX_VERDICT_BYTES)
+            if (statSync(file).size > MAX_STATE_BYTES)
                 throw new Error("Verdict file is too large.");
             const value: unknown = JSON.parse(readFileSync(file, "utf8"));
             if (!value || typeof value !== "object" || Array.isArray(value)) {
                 throw new Error("Invalid verdict file.");
             }
-            const cursor = (value as { fetchCursor?: unknown }).fetchCursor;
-            if (typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor > 0) {
-                fetchCursor = cursor;
+            const progress = value as { fetchCursor?: unknown; fetchPriorities?: unknown };
+            if (
+                typeof progress.fetchCursor === "number" &&
+                Number.isSafeInteger(progress.fetchCursor) &&
+                progress.fetchCursor > 0
+            ) {
+                fetchCursor = progress.fetchCursor;
             }
+            fetchPriorities = readPriorities(progress.fetchPriorities);
             for (const [key, verdict] of Object.entries(value)) {
                 if (
                     /^[0-9a-f]{64}$/.test(key) &&
@@ -47,6 +67,7 @@ export function validationMemo(file: string | undefined, validator: string, now 
     const checked = new Map<string, Verdict>();
     return {
         fetchCursor,
+        fetchPriorities,
         validate(
             entries: string,
             only: string[] | undefined,
@@ -65,19 +86,23 @@ export function validationMemo(file: string | undefined, validator: string, now 
             if (passed !== "deferred") checked.set(key, { passed, checkedAt: now() });
             return passed;
         },
-        save(incomplete: boolean, nextFetchCursor?: number) {
+        save(
+            incomplete: boolean,
+            nextFetchCursor?: number,
+            nextFetchPriorities: FetchPriority[] = [],
+        ) {
             if (!file) return;
             // Keep failed attempts only while working through a deferred queue. Retry them after a full pass.
             const results = [...checked].filter(
                 ([, verdict]) => fresh(verdict) && (verdict.passed || incomplete),
             );
-            const progress = { fetchCursor: nextFetchCursor };
-            const data = JSON.stringify({ ...Object.fromEntries(results), ...progress });
+            const progress = { fetchCursor: nextFetchCursor, fetchPriorities: nextFetchPriorities };
+            let data = JSON.stringify({ ...Object.fromEntries(results), ...progress });
+            if (Buffer.byteLength(data) > MAX_STATE_BYTES) data = JSON.stringify(progress);
+            // Do not resume from a cursor without its associated conflict priorities.
+            if (Buffer.byteLength(data) > MAX_STATE_BYTES) data = "{}";
             mkdirSync(dirname(file), { recursive: true });
-            writeFileSync(
-                file,
-                Buffer.byteLength(data) <= MAX_VERDICT_BYTES ? data : JSON.stringify(progress),
-            );
+            writeFileSync(file, data);
         },
     };
 }

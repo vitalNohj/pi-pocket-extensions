@@ -12,6 +12,8 @@ export const SKIP_REASONS = {
     gitLimit: "Exceeds the history, output, or content limit for automatic review.",
     fetch: "The sync could not fetch the pinned files within the Git fetch limits.",
     fetchDeferred: "Not fetched before the run reached its Git fetch time budget.",
+    priorityDeferred:
+        "An earlier, previously validated submission that touches the same files was deferred.",
     overlaySize: "The rollback record would be too large. Split or reduce the change.",
     deferred: "Not checked before the run reached its validation time budget.",
     retained: "The load recheck was deferred; the fork kept the already validated version.",

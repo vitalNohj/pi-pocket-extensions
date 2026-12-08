@@ -52,11 +52,14 @@ test("an incomplete fetch queue saves the next cursor, and a complete fetch clea
     const file = join(dir, "verdicts.json");
     const load = () => validationMemo(file, "validator-a");
     assert.equal(load().fetchCursor, undefined);
-    load().save(true, 34);
+    const prior = { number: 33, head: "a".repeat(40), paths: ["README.md"] };
+    load().save(true, 34, [prior]);
     const resumed = load();
     assert.equal(resumed.fetchCursor, 34);
+    assert.deepEqual(resumed.fetchPriorities, [prior]);
     resumed.save(false);
     assert.equal(load().fetchCursor, undefined);
+    assert.deepEqual(load().fetchPriorities, []);
 });
 
 test("reusing a pass does not extend its age or need time for a new check", (t) => {

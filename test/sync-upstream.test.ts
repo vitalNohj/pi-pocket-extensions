@@ -893,6 +893,56 @@ test("the fetch queue resumes at its cursor without changing merge order", (t) =
     assert.equal(complete.fetchCursor, undefined);
 });
 
+test("a deferred older head keeps priority over a conflicting replacement", (t) => {
+    const g = gallery(t);
+    const edit = (number: number, name: string) =>
+        g.pull(number, (dir) => {
+            g.entry(dir, name);
+            writeFileSync(join(dir, "README.md"), `${name}\n`);
+        });
+    const older = edit(35, "older-clock");
+    const newer = edit(36, "newer-clock");
+    const unrelated = g.pull(37, (dir) => g.entry(dir, "independent-clock"));
+    const open = [older, newer, unrelated];
+    const attempt = (
+        fetchBudgetMs: number,
+        prior?: ReturnType<typeof prepareSync>,
+        pulls = open,
+    ) => {
+        const dir = g.checkout();
+        let time = 0;
+        const result = prepareSync(dir, g.remotes, head(dir), undefined, {
+            open: pulls,
+            validator: fixtureValidator,
+            fetchBudgetMs,
+            fetchCursor: prior ? newer.number : undefined,
+            fetchPriorities: prior?.fetchPriorities,
+            fetchClock: () => (time += 5000),
+            validate: () => true,
+        });
+        if (result.tree) publishSync(dir, g.remotes.fork, { ...result, tree: result.tree });
+        return result;
+    };
+    const initial = attempt(30_000);
+    assert.deepEqual(initial.accepted, [older]);
+    g.change("upstream", (dir) => g.entry(dir, "official-clock"));
+
+    const limited = attempt(40_000, initial);
+    assert.deepEqual(limited.accepted, [unrelated]);
+    assert.deepEqual(limited.skipped, [
+        { number: older.number, reason: "fetchDeferred" },
+        { number: newer.number, reason: "priorityDeferred" },
+    ]);
+    assert.ok(forkIndex(g).some(({ name }) => name === "official-clock"));
+    assert.equal(forkFile(g, "README.md"), "Gallery overview");
+    const stillLimited = attempt(35_000, limited);
+    assert.deepEqual(stillLimited.skipped, limited.skipped);
+    assert.deepEqual(attempt(40_000, stillLimited, [newer, unrelated]).accepted, [
+        newer,
+        unrelated,
+    ]);
+});
+
 test("validation logs keep every diagnostic between the markers on one stream", (t) => {
     const out = t.mock.method(process.stdout, "write", () => true);
     const err = t.mock.method(process.stderr, "write", () => true);

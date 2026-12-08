@@ -28,7 +28,12 @@ import {
     type Pull,
     type Skip,
 } from "./sync-github.ts";
-import { VERDICT_ARTIFACT, validationMemo, type ValidationResult } from "./sync-verdicts.ts";
+import {
+    VERDICT_ARTIFACT,
+    validationMemo,
+    type FetchPriority,
+    type ValidationResult,
+} from "./sync-verdicts.ts";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const REMOTES = {
@@ -83,12 +88,14 @@ type PullSync = {
     fetchBudgetMs?: number;
     fetchClock?: () => number;
     fetchCursor?: number;
+    fetchPriorities?: FetchPriority[];
 } & ({ validate: Validation } | { replay: true });
 type SyncResult = Heads & {
     tree?: string;
     accepted?: Pull[];
     skipped?: Skip[];
     fetchCursor?: number;
+    fetchPriorities?: FetchPriority[];
 };
 type OverlayHeader = { format: 1; pulls: Pull[]; validator?: string; deleted?: string[] };
 // Store the exact preimage, not just its object ID: a merged Markdown blob may not be in history.
@@ -731,9 +738,9 @@ export function prepareSync(
     );
     const accepted: Pull[] = [];
     const skipped: Skip[] = [];
-    const results: Pick<SyncResult, "accepted" | "skipped" | "fetchCursor"> = pullSync
-        ? { accepted, skipped }
-        : {};
+    const fetchPriorities: FetchPriority[] = [];
+    const results: Pick<SyncResult, "accepted" | "skipped" | "fetchCursor" | "fetchPriorities"> =
+        pullSync ? { accepted, skipped, fetchPriorities } : {};
     if (baseline === baseTree && !newMain && !open.length) {
         return { base, upstream, ...results };
     }
@@ -784,6 +791,10 @@ export function prepareSync(
         validator: pulls.length ? pullSync?.validator : undefined,
         deleted: keepDeleted.length ? keepDeleted : undefined,
     });
+    const previousPriorities = new Map(
+        pullSync?.fetchPriorities?.map((item) => [item.number, item]),
+    );
+    const reservedPaths = new Set<string>();
     let tree = baseline;
     const overlayPaths = new Map<string, SizedPath>();
     let overlaySize = 0;
@@ -793,9 +804,24 @@ export function prepareSync(
         if (!item) continue;
         const url = pullUrl(pull.number);
         try {
-            if (item instanceof Refusal) throw item;
+            if (item instanceof Refusal) {
+                const prior = previousPriorities.get(pull.number);
+                // Keep conflict priority for an unchanged, validated head until it can be checked.
+                // Do not reserve any path against official main or restore unverified files.
+                if (item.reason === "fetchDeferred" && prior?.head === pull.head) {
+                    for (const path of prior.paths) reservedPaths.add(path);
+                    fetchPriorities.push(prior);
+                }
+                throw item;
+            }
             const merged = mergePull(dir, tree, pull.head, item);
             if (!merged) continue;
+            if (merged.changes.some((path) => reservedPaths.has(path))) {
+                throw new Refusal(
+                    "priorityDeferred",
+                    "An earlier deferred submission touches the same files.",
+                );
+            }
             const delta = overlayDelta(
                 dir,
                 baseline,
@@ -842,6 +868,7 @@ export function prepareSync(
             }
             overlaySize = delta.size;
             accepted.push(pull);
+            fetchPriorities.push({ ...pull, paths: merged.changes });
             console.log(`Accepted ${url} at ${pull.head}.`);
         } catch (error) {
             const refusal = pullRefusal(error);
@@ -1115,6 +1142,7 @@ async function run() {
                 open: pulls,
                 validator,
                 fetchCursor: memo.fetchCursor,
+                fetchPriorities: memo.fetchPriorities,
                 validate: (candidate, only) =>
                     memo.validate(
                         git(candidate, "ls-files", "-s", "-z", "--", "entries"),
@@ -1139,6 +1167,7 @@ async function run() {
                     reason === "deferred" || reason === "retained" || reason === "fetchDeferred",
             ),
             result.fetchCursor,
+            result.fetchPriorities,
         );
         output({
             tree: result.tree ?? "",

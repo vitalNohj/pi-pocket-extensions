@@ -40,6 +40,8 @@ from oldest to newest. A pull request can add or update entries and carry confli
 The fork keeps its own entry if the names clash. The sync limits each Git fetch and the total
 fetch time for open submissions. If it reaches the limit, the next run starts with the first
 submission it could not fetch. It still merges fetched submissions from oldest to newest.
+An unchanged, previously validated submission that waits for a fetch keeps priority over newer
+submissions that touch the same files. Official updates and unrelated files can still sync.
 It checks history, paths and file types before downloading file contents. The sync lists skipped
 submissions and their reasons in one issue in this fork. It does not write to Tanner's gallery.
 
