@@ -1062,6 +1062,19 @@ test("fetch cleanup leaves a separate operation's temporary pack alone", (t) => 
     }
 });
 
+function withFixtureEnvironment(overrides: Record<string, string>, check: () => void) {
+    const saved = Object.keys(overrides).map((name) => [name, process.env[name]] as const);
+    try {
+        Object.assign(process.env, overrides);
+        check();
+    } finally {
+        for (const [name, value] of saved) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+    }
+}
+
 test("a private fetch does not inherit the candidate's repository paths", (t) => {
     const g = gallery(t);
     const pull = g.pull(52, (dir) => g.entry(dir, "new-clock"));
@@ -1069,10 +1082,7 @@ test("a private fetch does not inherit the candidate's repository paths", (t) =>
     const gitDir = join(dir, ".git");
     const objects = join(dir, "..", "candidate-objects");
     renameSync(join(gitDir, "objects"), objects);
-    const overrides = { GIT_DIR: gitDir, GIT_OBJECT_DIRECTORY: objects };
-    const saved = Object.keys(overrides).map((name) => [name, process.env[name]] as const);
-    try {
-        Object.assign(process.env, overrides);
+    withFixtureEnvironment({ GIT_DIR: gitDir, GIT_OBJECT_DIRECTORY: objects }, () => {
         const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
             open: [pull],
             validator: fixtureValidator,
@@ -1081,12 +1091,71 @@ test("a private fetch does not inherit the candidate's repository paths", (t) =>
         assert.deepEqual(plan.accepted, [pull]);
         assert.equal(git(dir, "rev-parse", "FETCH_HEAD"), g.start);
         assert.equal(process.env.GIT_OBJECT_DIRECTORY, objects);
-    } finally {
-        for (const [name, value] of saved) {
-            if (value === undefined) delete process.env[name];
-            else process.env[name] = value;
-        }
-    }
+    });
+});
+
+test("a private fetch can read environment-configured Git alternates", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(53, (dir) => g.entry(dir, "alternate-clock"));
+    const dir = g.checkout();
+    const objects = join(dir, ".git", "objects");
+    const alternate = "../borrowed: gallery objects";
+    renameSync(objects, join(dir, alternate));
+    mkdirSync(objects);
+    withFixtureEnvironment({ GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(alternate) }, () => {
+        const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+            open: [pull],
+            validator: fixtureValidator,
+            validate: () => true,
+        });
+        assert.deepEqual(plan.accepted, [pull]);
+    });
+});
+
+test("a private fetch preserves only indexed proxy and CA configuration in order", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(54, (dir) => g.entry(dir, "proxy-clock"));
+    const dir = g.checkout();
+    const timeout = checked(run(dir, "sh", "-c", "command -v timeout"));
+    const bin = mkdtempSync(join(tmpdir(), "gallery-fetch-config-"));
+    t.after(() => rmSync(bin, { recursive: true, force: true }));
+    const probe = join(bin, "observed-env");
+    const config = [
+        ["http.proxy", "https://first.example.invalid"],
+        ["core.abbrev", "12"],
+        ["http.https://example.invalid/CasePath/.sslCAInfo", "/fixture/ca.pem"],
+        ["http.proxy", "https://second.example.invalid"],
+    ];
+    const names = [
+        "GIT_CONFIG_COUNT",
+        ...config.flatMap((_, i) => [`GIT_CONFIG_KEY_${i}`, `GIT_CONFIG_VALUE_${i}`]),
+    ];
+    const variables = names.map((name) => `"$${name}"`).join(" ");
+    writeFileSync(
+        join(bin, "timeout"),
+        `#!/bin/sh\nprintf '%s\\n' ${variables} > ${JSON.stringify(probe)}\nexec ${JSON.stringify(timeout)} "$@"\n`,
+        { mode: 0o700 },
+    );
+    const overrides = Object.fromEntries(
+        names.map((name, i) => [name, [String(config.length), ...config.flat()][i]!]),
+    );
+    withFixtureEnvironment({ ...overrides, PATH: `${bin}:${process.env.PATH!}` }, () => {
+        const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+            open: [pull],
+            validator: fixtureValidator,
+            validate: () => true,
+        });
+        assert.deepEqual(plan.accepted, [pull]);
+        assert.deepEqual(readFileSync(probe, "utf8").split("\n"), [
+            "3",
+            ...config[0]!,
+            ...config[2]!,
+            ...config[3]!,
+            "",
+            "",
+            "",
+        ]);
+    });
 });
 
 test("a hard pack limit cannot hold back an unrelated accepted head", (t) => {

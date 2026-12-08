@@ -85,6 +85,7 @@ export type Candidate = Heads & { tree: string };
 type Expected = { upstream: string; tree?: string };
 type Validation = (dir: string, only?: string[]) => ValidationResult;
 type FetchObjects = (wants: string[], blobs?: boolean) => string | undefined;
+type PrivateFetch = { env: NodeJS.ProcessEnv; objects: string; alternates: string };
 type PullSync = {
     open: Pull[];
     validator: string;
@@ -558,25 +559,61 @@ function checkFetchResult(result: SpawnSyncReturns<string>, packDir: string, max
     );
 }
 
-function privateGitEnvironment(dir: string): NodeJS.ProcessEnv {
+function copyFetchHttpConfig(from: NodeJS.ProcessEnv, to: NodeJS.ProcessEnv) {
+    // Keep only proxy and CA settings. Do not copy headers, repo paths, URL rewrites, or includes.
+    const supported =
+        /^http(?:\..+)?\.(proxy|proxyAuthMethod|sslCAInfo|sslCAPath|proxySSLCAInfo)$/i;
+    const count = Number(from.GIT_CONFIG_COUNT);
+    if (!Number.isSafeInteger(count)) return;
+    let kept = 0;
+    for (let i = 0; i < count; i++) {
+        const key = from[`GIT_CONFIG_KEY_${i}`];
+        const value = from[`GIT_CONFIG_VALUE_${i}`];
+        if (key === undefined || value === undefined) break;
+        if (!supported.test(key)) continue;
+        to[`GIT_CONFIG_KEY_${kept}`] = key;
+        to[`GIT_CONFIG_VALUE_${kept}`] = value;
+        kept++;
+    }
+    if (kept) to.GIT_CONFIG_COUNT = String(kept);
+}
+
+function privateFetchContext(dir: string): PrivateFetch {
     const env = { ...process.env };
     // Git lists the variables that would otherwise redirect commands to the caller's repository.
     for (const name of git(dir, "rev-parse", "--local-env-vars").trim().split("\n")) {
         delete env[name];
     }
-    return env;
+    for (const name of Object.keys(env)) {
+        if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)) delete env[name];
+    }
+    copyFetchHttpConfig(process.env, env);
+    const objects = git(
+        dir,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ).replace(/\n$/, "");
+    const lookup = [objects];
+    if (process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES) {
+        // Ask Git to resolve relative paths and C-style quoting under the candidate's own settings.
+        const prefix = "alternate: ";
+        for (const line of git(dir, "count-objects", "-v").split("\n")) {
+            if (line.startsWith(prefix)) lookup.push(line.slice(prefix.length));
+        }
+    }
+    return { env, objects, alternates: `${lookup.join("\n")}\n` };
 }
 
 function fetchPullPack(
-    dir: string,
+    { env, objects, alternates }: PrivateFetch,
     remote: string,
     upstream: string,
     wants: string[],
-    env: NodeJS.ProcessEnv,
     blobs = false,
     maxBytes = PULL_OBJECT_MAX_BYTES,
 ) {
-    const objects = git(dir, "rev-parse", "--path-format=absolute", "--git-path", "objects").trim();
     // Use private Git metadata and objects, without a checkout. Read candidate objects via
     // alternates, and keep partial packs and FETCH_HEAD out of the shared store.
     const scratch = mkdtempSync(join(objects, "gallery-fetch-"));
@@ -584,7 +621,7 @@ function fetchPullPack(
     const scratchGit = (...args: string[]) => gitOutput(gitResult(scratch, args, env), args[0]!);
     try {
         scratchGit("init", "--bare", "--object-format=sha1", "--template=", "--quiet");
-        writeFileSync(join(scratch, "objects/info/alternates"), `${objects}\n`);
+        writeFileSync(join(scratch, "objects/info/alternates"), alternates);
         if (!blobs) scratchGit("update-ref", "refs/heads/main", upstream);
         // Keep the response packed, and bound the transport and indexer process group.
         const result = spawnSync(
@@ -646,7 +683,7 @@ function pullFetcher(
     // Charge both filtered head fetches and file fetches, but not local checks or validation.
     // The writer gets extra time to replay the validated subset on a different runner.
     let remaining = budgetMs;
-    let privateEnv: NodeJS.ProcessEnv | undefined;
+    let context: PrivateFetch | undefined;
     const maxFetchMs = (PULL_FETCH_SECONDS + PULL_FETCH_CLEANUP_SECONDS) * 1000;
     return (wants, blobs) => {
         if (remaining < maxFetchMs) {
@@ -654,8 +691,8 @@ function pullFetcher(
         }
         const started = clock();
         try {
-            privateEnv ??= privateGitEnvironment(dir);
-            return fetchPullPack(dir, remote, upstream, wants, privateEnv, blobs, maxBytes);
+            context ??= privateFetchContext(dir);
+            return fetchPullPack(context, remote, upstream, wants, blobs, maxBytes);
         } finally {
             remaining -= clock() - started;
         }
