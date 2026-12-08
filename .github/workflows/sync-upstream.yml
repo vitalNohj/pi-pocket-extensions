@@ -30,6 +30,7 @@ jobs:
             accepted: ${{ steps.validate.outputs.accepted }}
             skipped: ${{ steps.validate.outputs.skipped }}
             tree: ${{ steps.validate.outputs.tree }}
+            validator: ${{ steps.validate.outputs.validator }}
         steps:
             - name: Get the trusted fork revision
               uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -139,6 +140,7 @@ jobs:
                   GALLERY_PULLS: ${{ needs.validate.outputs.pulls }}
                   GALLERY_ACCEPTED: ${{ needs.validate.outputs.accepted }}
                   GALLERY_TREE: ${{ needs.validate.outputs.tree }}
+                  GALLERY_VALIDATOR: ${{ needs.validate.outputs.validator }}
                   GITHUB_TOKEN: ${{ github.token }}
               run: |
                   mkdir "$RUNNER_TEMP/gallery-tools"

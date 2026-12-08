@@ -16,7 +16,13 @@ import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Pull } from "../scripts/sync-github.ts";
-import { OVERLAY_MAX_BYTES, prepareSync, publishSync } from "../scripts/sync-upstream.ts";
+import {
+    OVERLAY_MAX_BYTES,
+    checkPullHistory,
+    freshValidationTimeout,
+    prepareSync,
+    publishSync,
+} from "../scripts/sync-upstream.ts";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const pocket = resolve(repo, process.env.POCKET_DIR ?? "pi-pocket");
@@ -36,6 +42,7 @@ type Entry = {
     revoked?: { commit: string; reason: string }[];
 };
 const main = "refs/heads/main";
+const fixtureValidator = "a".repeat(64);
 
 function run(dir: string, command: string, ...args: string[]) {
     return spawnSync(command, args, { cwd: dir, encoding: "utf8" });
@@ -590,11 +597,12 @@ test("the push checks the advertised head even if a concurrent change would stil
     );
 });
 
-function syncPulls(g: Gallery, open: Pull[], deadline?: number) {
+function syncPulls(g: Gallery, open: Pull[], deadline?: number, validator = fixtureValidator) {
     const upstream = head(g.remotes.upstream);
     const planner = g.checkout();
     const plan = prepareSync(planner, g.remotes, head(planner), undefined, {
         open,
+        validator,
         validate: (dir, only) => {
             if (only?.length && deadline !== undefined && Date.now() >= deadline) return "deferred";
             const result = run(
@@ -620,6 +628,7 @@ function syncPulls(g: Gallery, open: Pull[], deadline?: number) {
         const replay = prepareSync(writer, g.remotes, plan.base, plan, {
             open: plan.accepted!,
             replay: true,
+            validator,
         });
         assert.equal(replay.tree, plan.tree);
         assert.deepEqual(replay.accepted, plan.accepted);
@@ -811,6 +820,7 @@ test("a moved pull request head after planning refuses the stale snapshot", (t) 
         prepareSync(writer, g.remotes, head(writer), undefined, {
             open: [stale],
             replay: true,
+            validator: fixtureValidator,
         }),
     );
 });
@@ -885,6 +895,9 @@ test("deferring a recheck retains the published version and still removes a clos
     const pull = g.pull(18, (dir) => g.entry(dir, "mirrored-clock"));
     const neighbor = g.pull(22, (dir) => g.entry(dir, "closed-clock"));
     assert.ok(syncPulls(g, [pull, neighbor]).tree);
+    const upgraded = syncPulls(g, [pull], Date.now(), "b".repeat(64));
+    assert.deepEqual(upgraded.skipped, [{ number: pull.number, reason: "deferred" }]);
+    assert.equal(upgraded.tree, undefined);
     const plan = syncPulls(g, [pull], Date.now());
     assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "retained" }]);
     assert.deepEqual(plan.accepted, [pull]);
@@ -948,19 +961,62 @@ test("the rollback size check allows an earlier path to replace a larger later r
     );
 });
 
-test("deleting a mirrored entry on the fork keeps it absent on later runs", (t) => {
+test("the fork's deletions of mirrored entries and Markdown survive later runs", (t) => {
     const g = gallery(t);
-    const open = g.pull(23, (dir) => g.entry(dir, "removed-clock"));
-    assert.ok(syncPulls(g, [open]).tree);
-    g.change("fork", (dir) => rmSync(join(dir, "entries/removed-clock.json")));
+    const doc = "docs/guides/clock.md";
+    const entry = g.pull(23, (dir) => g.entry(dir, "removed-clock"));
+    const documented = g.pull(25, (dir) => {
+        g.entry(dir, "documented-clock");
+        writeFileSync(join(dir, doc), "Clock guide\n");
+    });
+    const open = [entry, documented];
+    assert.ok(syncPulls(g, open).tree);
+    g.change("fork", (dir) => {
+        rmSync(join(dir, "entries/removed-clock.json"));
+        rmSync(join(dir, doc));
+    });
     for (let run = 0; run < 2; run++) {
-        const plan = syncPulls(g, [open]);
-        assert.deepEqual(plan.skipped, [{ number: open.number, reason: "fork" }]);
+        const plan = syncPulls(g, open);
+        assert.deepEqual(
+            plan.skipped,
+            open.map(({ number }) => ({ number, reason: "fork" })),
+        );
         assert.deepEqual(
             forkIndex(g).map((entry) => entry.name),
             ["acme-clock"],
         );
+        assert.equal(git(g.remotes.fork, "ls-tree", main, "--", doc), "");
     }
+});
+
+test("metadata-only checks must fit the budget and can use time reserved from load checks", () => {
+    assert.equal(freshValidationTimeout([], 29_999), undefined);
+    assert.equal(freshValidationTimeout([], 30_000), 15_000);
+    assert.equal(freshValidationTimeout(["clock"], 194_999), undefined);
+    assert.equal(freshValidationTimeout(["clock"], 195_000), 120_000);
+    assert.equal(freshValidationTimeout(undefined, 374_999), undefined);
+    assert.equal(freshValidationTimeout(undefined, 375_000), 360_000);
+});
+
+test("the submission history limit counts empty commits too", (t) => {
+    const g = gallery(t);
+    const dir = g.checkout("upstream");
+    const from = head(dir);
+    git(
+        dir,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Prepare submission",
+    );
+    g.entry(dir, "history-clock");
+    const to = commit(dir, "Add an entry");
+    assert.doesNotThrow(() => checkPullHistory(dir, from, to, 2));
+    assert.throws(() => checkPullHistory(dir, from, to, 1), { reason: "gitLimit" });
 });
 
 test("pending entry changes cannot remove a published revocation", (t) => {
