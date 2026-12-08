@@ -9,13 +9,14 @@ const ISSUE_MARKER = "<!-- gallery-sync-skips -->";
 export type Pull = { number: number; head: string };
 export const SKIP_REASONS = {
     scope: "Changes files outside the allowed catalog and Markdown scope, or uses an unsupported path or file type.",
-    gitLimit: "Exceeds the history or output limit for automatic review.",
+    gitLimit: "Exceeds the history, output, or content limit for automatic review.",
+    fetch: "The sync could not fetch the pinned files within the Git fetch limits.",
     overlaySize: "The rollback record would be too large. Split or reduce the change.",
     deferred: "Not checked before the run reached its validation time budget.",
     retained: "The load recheck was deferred; the fork kept the already validated version.",
-    revocation: "Removes a published revocation. Only upstream main can remove it.",
+    revocation: "Changes revocations. Revocation changes must land on upstream main first.",
     publicationDeferred:
-        "Passed validation, but the run kept the previous catalog because validation was incomplete.",
+        "Passed validation, but the run kept the previous catalog because not all checks could finish.",
     removal: "Removes a catalog entry. Pending changes can only add or update entries.",
     fork: "The fork owns an affected entry or document and keeps its own changes.",
     conflict: "Does not merge cleanly with the fork or another pending change.",

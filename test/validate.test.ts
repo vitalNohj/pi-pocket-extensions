@@ -47,6 +47,18 @@ test("a load worker that exits with status zero without a result fails the check
     assert.deepEqual(result, { error: "The load worker exited before it completed (code 0)." });
 });
 
+test("a slow load worker returns a timeout error", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "gallery-load-deadline-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await mkdir(join(dir, "test"));
+    await writeFile(
+        join(dir, "test", "helpers.ts"),
+        'import { setTimeout } from "node:timers/promises";\nawait setTimeout(300);\n',
+    );
+    const result = await loadExtension(dir, "fixture-clock", new Map(), 100);
+    assert.deepEqual(result, { error: "The load worker did not finish within 100 ms." });
+});
+
 test("a correct entry passes", async () => {
     const result = await validate(join(fixtures, "entries"));
 

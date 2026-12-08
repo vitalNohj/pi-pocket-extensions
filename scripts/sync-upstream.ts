@@ -40,6 +40,9 @@ const CHECKPOINT = ".github/gallery-upstream";
 const OVERLAY = ".github/gallery-pulls.json";
 export const OVERLAY_MAX_BYTES = 4 * 1024 * 1024;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const PULL_OBJECT_MAX_BYTES = 16 * 1024 * 1024;
+const PULL_FETCH_SECONDS = 20;
+const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" };
 const GIT_OPTIONS = [
     "--no-replace-objects",
     "--literal-pathspecs",
@@ -87,7 +90,7 @@ class Refusal extends Error {
 function gitResult(dir: string, args: string[], env?: NodeJS.ProcessEnv, input?: string | Buffer) {
     const result = spawnSync("git", [...GIT_OPTIONS, ...args], {
         cwd: dir,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
+        env: { ...process.env, ...GIT_ENV, ...env },
         input,
         encoding: "utf8",
         maxBuffer: GIT_MAX_BUFFER,
@@ -110,7 +113,11 @@ function git(dir: string, ...args: string[]): string {
 }
 
 function gitBytes(dir: string, ...args: string[]): Buffer {
-    return execFileSync("git", [...GIT_OPTIONS, ...args], { cwd: dir, maxBuffer: GIT_MAX_BUFFER });
+    return execFileSync("git", [...GIT_OPTIONS, ...args], {
+        cwd: dir,
+        env: { ...process.env, ...GIT_ENV },
+        maxBuffer: GIT_MAX_BUFFER,
+    });
 }
 
 function gitRecords(dir: string, ...args: string[]): string[] {
@@ -470,32 +477,106 @@ function mergeMain(dir: string, { base, upstream }: Heads, clean: string): strin
     return tree;
 }
 
-function fetchPullHeads(dir: string, remote: string, pulls: Pull[]) {
-    const ref = (number: number) => `refs/gallery-pulls/${number}`;
-    if (!pulls.length) return;
-    git(
-        dir,
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        remote,
-        ...pulls.map(({ number }) => `+refs/pull/${number}/head:${ref(number)}`),
+function fetchPullPack(dir: string, remote: string, wants: string[], blobs = false) {
+    // Git keeps the response packed instead of writing each object separately. Bound the pack,
+    // indexer's memory and whole process group, including the transport and index-pack children.
+    const result = spawnSync(
+        "timeout",
+        [
+            "--kill-after=2s",
+            `${PULL_FETCH_SECONDS}s`,
+            "prlimit",
+            `--fsize=${PULL_OBJECT_MAX_BYTES}`,
+            "--as=1073741824",
+            "--",
+            "git",
+            ...GIT_OPTIONS,
+            "-c",
+            "fetch.unpackLimit=1",
+            "-c",
+            "pack.threads=1",
+            "-c",
+            `remote.gallery-pulls.url=${remote}`,
+            "-c",
+            "remote.gallery-pulls.promisor=true",
+            ...(blobs ? ["-c", "fetch.negotiationAlgorithm=noop"] : []),
+            "fetch",
+            "--filter=blob:none",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--no-write-fetch-head",
+            "--no-progress",
+            "gallery-pulls",
+            ...wants,
+        ],
+        {
+            cwd: dir,
+            env: { ...process.env, ...GIT_ENV },
+            encoding: "utf8",
+            maxBuffer: GIT_MAX_BUFFER,
+        },
     );
-    for (const { number, head } of pulls) {
-        if (git(dir, "rev-parse", "--verify", `${ref(number)}^{commit}`).trim() !== head) {
-            throw new Error(`${pullUrl(number)} changed after planning. Start a new run.`);
-        }
+    if (result.error) throw result.error;
+    if (result.status === 0) return;
+    // timeout/prlimit could not start Git; this is a runner failure, not a submission refusal.
+    if (result.status !== null && result.status >= 125 && result.status <= 127) {
+        gitOutput(result, "fetch setup");
+    }
+    const detail = result.stderr.trim().slice(0, 400) || result.signal || result.status;
+    throw new Refusal(
+        "fetch",
+        `The pinned objects could not be fetched within the sync limits (${JSON.stringify(detail)}).`,
+    );
+}
+
+function fetchPullHead(dir: string, remote: string, { number, head }: Pull) {
+    const ref = `refs/gallery-pulls/${number}`;
+    fetchPullPack(dir, remote, [`+refs/pull/${number}/head:${ref}`]);
+    if (git(dir, "rev-parse", "--verify", `${ref}^{commit}`).trim() !== head) {
+        throw new Error(`${pullUrl(number)} changed after planning. Start a new run.`);
     }
 }
 
-function revokedCommits(dir: string, tree: string, path: string): string[] {
+function missingPullBlobs(dir: string, blobs: string[]): string[] {
+    if (!blobs.length) return [];
+    const records = gitOutput(
+        gitResult(
+            dir,
+            ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+            undefined,
+            `${blobs.join("\n")}\n`,
+        ),
+        "cat-file",
+    );
+    let size = 0;
+    const missing = new Set<string>();
+    for (const record of records.trimEnd().split("\n")) {
+        const [oid, type, bytes] = record.split(" ");
+        if (type === "missing") {
+            missing.add(objectId(oid, "missing pull request blob"));
+        } else if (type !== "blob") {
+            throw new Refusal("scope", "A changed file does not point to a Git blob.");
+        } else if ((size += Number(bytes)) > PULL_OBJECT_MAX_BYTES) {
+            throw new Refusal("gitLimit", "The changed files exceed the sync's content limit.");
+        }
+    }
+    return [...missing];
+}
+
+function revocationRecords(dir: string, tree: string, path: string): Map<string, string> {
     const oid = fileId(dir, tree, path);
-    if (!oid) return [];
+    if (!oid) return new Map();
     try {
         const entry = JSON.parse(gitBytes(dir, "cat-file", "blob", oid).toString("utf8"));
-        return Array.isArray(entry?.revoked)
-            ? entry.revoked.map((record: { commit: string }) => record?.commit)
-            : [];
+        return new Map(
+            Array.isArray(entry?.revoked)
+                ? entry.revoked.map(({ commit, reason }: { commit: string; reason: string }) => [
+                      commit,
+                      reason,
+                  ])
+                : [],
+        );
     } catch {
         throw new Refusal("validation", `Cannot read the entry at ${path}.`);
     }
@@ -503,6 +584,7 @@ function revokedCommits(dir: string, tree: string, path: string): string[] {
 
 function mergePull(
     dir: string,
+    remote: string,
     tree: string,
     upstream: string,
     head: string,
@@ -523,8 +605,8 @@ function mergePull(
     if (paths.length > 256)
         throw new Refusal("scope", "The pull request changes more than 256 paths.");
     checkPaths(paths, "Pull request");
-    const entries = paths.filter((path) => ENTRY_PATH.test(path));
-    if (!entries.length) return; // Only submissions that add or update entries are candidates.
+    if (!paths.some((path) => ENTRY_PATH.test(path))) return;
+    const blobs: string[] = [];
     for (const path of paths) {
         const blob = fileId(dir, head, path);
         if (forkEntries.has(path) || (blob && forkDeletes.has(path))) {
@@ -533,6 +615,15 @@ function mergePull(
         if (ENTRY_PATH.test(path) && !blob) {
             throw new Refusal("removal", `The pull request deletes ${path}.`);
         }
+        if (blob) blobs.push(blob);
+    }
+    // The ancestor and current tree are local. Fetch only the missing, in-scope head blobs.
+    const missing = missingPullBlobs(dir, blobs);
+    if (missing.length) {
+        fetchPullPack(dir, remote, missing, true);
+        if (missingPullBlobs(dir, blobs).length) {
+            throw new Refusal("fetch", "The upstream pack did not contain the requested files.");
+        }
     }
     const merged = mergeTree(dir, tree, head, ancestor);
     const changes = changedPaths(dir, tree, merged);
@@ -540,15 +631,13 @@ function mergePull(
     const changedEntries = changes.filter((path) => ENTRY_PATH.test(path));
     if (!changedEntries.length) return;
     for (const path of changedEntries) {
-        const prior = revokedCommits(dir, tree, path);
-        if (prior.length) {
-            const after = new Set(revokedCommits(dir, merged, path));
-            if (prior.some((commit) => !after.has(commit))) {
-                throw new Refusal(
-                    "revocation",
-                    `The pull request removes a revocation from ${path}.`,
-                );
-            }
+        const before = revocationRecords(dir, tree, path);
+        const after = revocationRecords(dir, merged, path);
+        if (
+            before.size !== after.size ||
+            [...before].some(([id, reason]) => after.get(id) !== reason)
+        ) {
+            throw new Refusal("revocation", `The pull request changes revocations in ${path}.`);
         }
     }
     const only = changedEntries.map((path) => path.slice(8, -5));
@@ -594,7 +683,6 @@ export function prepareSync(
         if (pullSync.validate(dir) !== true)
             throw new Error("The catalog from upstream main and the fork failed validation.");
     }
-    fetchPullHeads(dir, remotes.upstream, open);
     const forkEntries = new Set(
         changedPaths(dir, newMain ? checkpoint : upstream, clean, "entries").filter((path) =>
             ENTRY_PATH.test(path),
@@ -615,7 +703,16 @@ export function prepareSync(
     for (const pull of open) {
         const url = pullUrl(pull.number);
         try {
-            const merged = mergePull(dir, tree, upstream, pull.head, forkEntries, forkDeletes);
+            fetchPullHead(dir, remotes.upstream, pull);
+            const merged = mergePull(
+                dir,
+                remotes.upstream,
+                tree,
+                upstream,
+                pull.head,
+                forkEntries,
+                forkDeletes,
+            );
             if (!merged) continue;
             const delta = overlayDelta(
                 dir,
@@ -676,7 +773,7 @@ export function prepareSync(
             console.log(`Skipped ${url}: ${refusal.message}`);
             skipped.push({ number: pull.number, reason: refusal.reason });
             if (
-                refusal.reason === "deferred" &&
+                (refusal.reason === "deferred" || refusal.reason === "fetch") &&
                 previouslyMirrored.get(pull.number) === pull.head
             ) {
                 holdPublication = true;
@@ -685,7 +782,9 @@ export function prepareSync(
     }
 
     if (holdPublication) {
-        console.log("Keep the last published catalog: an unchanged mirrored head was deferred.");
+        console.log(
+            "Keep the last published catalog: an unchanged mirrored head could not be rechecked.",
+        );
         for (const { number, head } of accepted) {
             if (previouslyMirrored.get(number) !== head) {
                 skipped.push({ number, reason: "publicationDeferred" });

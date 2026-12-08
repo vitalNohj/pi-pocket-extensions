@@ -138,6 +138,8 @@ function gallery(t: TestContext, initial = ["acme-clock"]) {
     const start = commit(seed, "Configure the sync checkpoint");
     const remotes = { fork: join(root, "fork.git"), upstream: join(root, "upstream.git") };
     for (const remote of Object.values(remotes)) git(root, "clone", "-q", "--bare", seed, remote);
+    git(remotes.upstream, "config", "uploadpack.allowFilter", "true");
+    git(remotes.upstream, "config", "uploadpack.allowReachableSHA1InWant", "true");
 
     let clones = 0;
     const checkout = (side: keyof typeof remotes = "fork") => {
@@ -781,6 +783,33 @@ test("a pull request that touches scripts is refused even when it reverts the ch
     assert.equal(forkIndex(g).length, 1);
 });
 
+test("scope checks refuse a submission without downloading its file contents", (t) => {
+    const g = gallery(t);
+    const path = "docs/reference.txt";
+    const pull = g.pull(25, (dir) => {
+        g.entry(dir, "reference-clock");
+        writeFileSync(join(dir, path), "A reference document outside the Markdown scope\n");
+    });
+    const dir = g.checkout();
+    const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+        open: [pull],
+        validator: fixtureValidator,
+        validate: () => true,
+    });
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "scope" }]);
+    const blob = git(dir, "rev-parse", `${pull.head}:${path}`);
+    assert.notEqual(run(dir, "git", "--no-lazy-fetch", "cat-file", "-e", blob).status, 0);
+});
+
+test("an unavailable head does not stop the sync from including a clean neighbor", (t) => {
+    const g = gallery(t);
+    const missing = { number: 27, head: "b".repeat(40) };
+    const clean = g.pull(28, (dir) => g.entry(dir, "available-clock"));
+    const plan = syncPulls(g, [missing, clean]);
+    assert.deepEqual(plan.skipped, [{ number: missing.number, reason: "fetch" }]);
+    assert.deepEqual(plan.accepted, [clean]);
+});
+
 test("a load-test failure skips only the failed pull request", (t) => {
     const g = gallery(t);
     const bad = g.pull(9, (dir) =>
@@ -1035,4 +1064,16 @@ test("pending entry changes cannot remove a published revocation", (t) => {
     const plan = syncPulls(g, [pull]);
     assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "revocation" }]);
     assert.deepEqual(forkIndex(g)[0]!.revoked, [revoked]);
+});
+
+test("pending entry updates cannot add revocation records", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(26, (dir) =>
+        g.entry(dir, "acme-clock", (entry) => {
+            entry.revoked = [{ commit: "f".repeat(40), reason: "Archived version" }];
+        }),
+    );
+    const plan = syncPulls(g, [pull]);
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "revocation" }]);
+    assert.deepEqual(plan.accepted, []);
 });
