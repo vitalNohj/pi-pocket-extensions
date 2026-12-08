@@ -619,19 +619,25 @@ function missingPullBlobs(dir: string, blobs: string[]): string[] {
     return [...missing];
 }
 
-function revocationRecords(dir: string, tree: string, path: string): Map<string, string> {
+function entryPolicy(dir: string, tree: string, path: string) {
     const oid = fileId(dir, tree, path);
-    if (!oid) return new Map();
+    if (!oid) return { sourceRepo: undefined, revocations: new Map<string, string>() };
     try {
         const entry = JSON.parse(gitBytes(dir, "cat-file", "blob", oid).toString("utf8"));
-        return new Map(
-            Array.isArray(entry?.revoked)
-                ? entry.revoked.map(({ commit, reason }: { commit: string; reason: string }) => [
-                      commit,
-                      reason,
-                  ])
-                : [],
-        );
+        const repo = entry?.source?.repo;
+        return {
+            sourceRepo: typeof repo === "string" ? repo.toLowerCase() : undefined,
+            revocations: new Map<string, string>(
+                Array.isArray(entry?.revoked)
+                    ? entry.revoked.map(
+                          ({ commit, reason }: { commit: string; reason: string }) => [
+                              commit,
+                              reason,
+                          ],
+                      )
+                    : [],
+            ),
+        };
     } catch {
         throw new Refusal("validation", `Cannot read the entry at ${path}.`);
     }
@@ -689,11 +695,17 @@ function mergePull(dir: string, tree: string, head: string, ancestor: string) {
     const changedEntries = changes.filter((path) => ENTRY_PATH.test(path));
     if (!changedEntries.length) return;
     for (const path of changedEntries) {
-        const before = revocationRecords(dir, tree, path);
-        const after = revocationRecords(dir, merged, path);
+        const before = entryPolicy(dir, tree, path);
+        const after = entryPolicy(dir, merged, path);
+        if (before.sourceRepo && before.sourceRepo !== after.sourceRepo) {
+            throw new Refusal(
+                "sourceTransfer",
+                `The pull request changes the source repository in ${path}.`,
+            );
+        }
         if (
-            before.size !== after.size ||
-            [...before].some(([id, reason]) => after.get(id) !== reason)
+            before.revocations.size !== after.revocations.size ||
+            [...before.revocations].some(([id, reason]) => after.revocations.get(id) !== reason)
         ) {
             throw new Refusal("revocation", `The pull request changes revocations in ${path}.`);
         }
@@ -896,7 +908,16 @@ export function prepareSync(
         }
     }
 
-    if (holdPublication) {
+    // An incomplete check can preserve the old catalog only if none of its heads were rejected.
+    const rejectedMirrored = skipped.some(
+        ({ number, reason }) =>
+            previouslyMirrored.has(number) &&
+            reason !== "deferred" &&
+            reason !== "retained" &&
+            reason !== "fetchDeferred" &&
+            reason !== "priorityDeferred",
+    );
+    if (holdPublication && !rejectedMirrored) {
         console.log("Keep the last published catalog: an unchanged mirrored head was deferred.");
         for (const { number, head } of accepted) {
             if (previouslyMirrored.get(number) !== head) {

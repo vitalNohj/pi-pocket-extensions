@@ -37,7 +37,7 @@ type Entry = {
     title: string;
     version: string;
     author: { name: string; github?: string };
-    source: { commit: string };
+    source: { repo: string; commit: string };
     files: { name: string; size: number; sha256: string }[];
     declares: { extensions: string[]; tools: string[]; readOnlyTools: string[] };
     revoked?: { commit: string; reason: string }[];
@@ -971,6 +971,40 @@ test("a publication hold keeps only previously published priority records", (t) 
     );
 });
 
+test("a deferred recheck cannot keep a separate rejected head published", (t) => {
+    const g = gallery(t);
+    const rejected = g.pull(43, (dir) => g.entry(dir, "rejected-clock"));
+    const unresolved = g.pull(44, (dir) => g.entry(dir, "unresolved-clock"));
+    const open = [rejected, unresolved];
+    const first = g.checkout();
+    const published = prepareSync(first, g.remotes, head(first), undefined, {
+        open,
+        validator: fixtureValidator,
+        validate: () => true,
+    });
+    assert.deepEqual(published.accepted, open);
+    assert.ok(published.tree);
+    publishSync(first, g.remotes.fork, { ...published, tree: published.tree });
+
+    const next = g.checkout();
+    const plan = prepareSync(next, g.remotes, head(next), undefined, {
+        open,
+        validator: "b".repeat(64),
+        validate: (_dir, only) => {
+            if (only?.includes("rejected-clock")) return false;
+            if (only?.includes("unresolved-clock")) return "deferred";
+            return true;
+        },
+    });
+    assert.deepEqual(plan.skipped, [
+        { number: rejected.number, reason: "validation" },
+        { number: unresolved.number, reason: "deferred" },
+    ]);
+    assert.ok(plan.tree);
+    publishSync(next, g.remotes.fork, { ...plan, tree: plan.tree });
+    assert.ok(!forkIndex(g).some(({ name }) => name === "rejected-clock"));
+});
+
 test("a planned head cannot reserve a path if the writer did not publish it", (t) => {
     const g = gallery(t);
     const edit = (number: number, name: string) =>
@@ -1304,6 +1338,18 @@ test("pending entry changes cannot remove a published revocation", (t) => {
     const plan = syncPulls(g, [pull]);
     assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "revocation" }]);
     assert.deepEqual(forkIndex(g)[0]!.revoked, [revoked]);
+});
+
+test("pending entry updates cannot change an official source repository", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(45, (dir) => {
+        g.entry(dir, "acme-clock", (entry) => {
+            entry.source.repo = "fixture/another-clock";
+        });
+    });
+    const plan = syncPulls(g, [pull]);
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "sourceTransfer" }]);
+    assert.deepEqual(plan.accepted, []);
 });
 
 test("pending entry updates cannot add revocation records", (t) => {

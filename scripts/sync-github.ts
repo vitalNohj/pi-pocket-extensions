@@ -18,6 +18,8 @@ export const SKIP_REASONS = {
     deferred: "Not checked before the run reached its validation time budget.",
     retained: "The load recheck was deferred; the fork kept the already validated version.",
     revocation: "Changes revocations. Revocation changes must land on upstream main first.",
+    sourceTransfer:
+        "Changes an existing listing's source repository. Source transfers must land on upstream main first.",
     publicationDeferred:
         "Passed validation, but the run kept the previous catalog because not all checks could finish.",
     removal: "Removes a catalog entry. Pending changes can only add or update entries.",
