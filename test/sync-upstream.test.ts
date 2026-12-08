@@ -943,6 +943,67 @@ test("a deferred older head keeps priority over a conflicting replacement", (t) 
     ]);
 });
 
+test("a publication hold keeps only previously published priority records", (t) => {
+    const g = gallery(t);
+    const older = g.pull(38, (dir) => g.entry(dir, "published-clock"));
+    const unpublished = g.pull(39, (dir) => g.entry(dir, "unpublished-clock"));
+    const first = g.checkout();
+    const published = prepareSync(first, g.remotes, head(first), undefined, {
+        open: [older],
+        validator: fixtureValidator,
+        validate: () => true,
+    });
+    assert.ok(published.tree);
+    publishSync(first, g.remotes.fork, { ...published, tree: published.tree });
+
+    const next = g.checkout();
+    const held = prepareSync(next, g.remotes, head(next), undefined, {
+        open: [older, unpublished],
+        validator: "b".repeat(64),
+        fetchPriorities: published.fetchPriorities,
+        validate: (_dir, only) => (only?.includes("published-clock") ? "deferred" : true),
+    });
+    assert.equal(held.tree, undefined);
+    assert.deepEqual(held.accepted, []);
+    assert.deepEqual(
+        held.fetchPriorities?.map(({ number }) => number),
+        [older.number],
+    );
+});
+
+test("a planned head cannot reserve a path if the writer did not publish it", (t) => {
+    const g = gallery(t);
+    const edit = (number: number, name: string) =>
+        g.pull(number, (dir) => {
+            g.entry(dir, name);
+            writeFileSync(join(dir, "README.md"), `${name}\n`);
+        });
+    const older = edit(41, "older-clock");
+    const newer = edit(42, "newer-clock");
+    const first = g.checkout();
+    const unpublished = prepareSync(first, g.remotes, head(first), undefined, {
+        open: [older],
+        validator: fixtureValidator,
+        validate: () => true,
+    });
+    assert.deepEqual(unpublished.accepted, [older]);
+    assert.ok(unpublished.tree);
+
+    const next = g.checkout();
+    let time = 0;
+    const plan = prepareSync(next, g.remotes, head(next), undefined, {
+        open: [older, newer],
+        validator: fixtureValidator,
+        fetchPriorities: unpublished.fetchPriorities,
+        fetchCursor: newer.number,
+        fetchBudgetMs: 30_000,
+        fetchClock: () => (time += 5000),
+        validate: () => true,
+    });
+    assert.deepEqual(plan.accepted, [newer]);
+    assert.deepEqual(plan.skipped, [{ number: older.number, reason: "fetchDeferred" }]);
+});
+
 test("validation logs keep every diagnostic between the markers on one stream", (t) => {
     const out = t.mock.method(process.stdout, "write", () => true);
     const err = t.mock.method(process.stderr, "write", () => true);

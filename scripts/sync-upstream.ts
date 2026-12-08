@@ -367,6 +367,7 @@ function withoutOverlay(dir: string, base: string) {
             mirrored: [] as Pull[],
             validator: undefined,
             deleted,
+            metadata,
         };
     const overlay = JSON.parse(gitBytes(dir, "cat-file", "blob", metadata).toString("utf8"));
     if (overlay.format !== 1 || !Array.isArray(overlay.paths))
@@ -421,6 +422,7 @@ function withoutOverlay(dir: string, base: string) {
         mirrored: parsePulls(overlay.pulls),
         validator,
         deleted,
+        metadata,
     };
 }
 
@@ -720,6 +722,7 @@ export function prepareSync(
         mirrored,
         validator: previousValidator,
         deleted,
+        metadata: publishedOverlay,
     } = withoutOverlay(dir, base);
     const previouslyMirrored = new Map(mirrored.map(({ number, head }) => [number, head]));
     const newMain = !contains(dir, base, upstream);
@@ -794,6 +797,10 @@ export function prepareSync(
     const previousPriorities = new Map(
         pullSync?.fetchPriorities?.map((item) => [item.number, item]),
     );
+    // A planning artifact alone does not prove publication. Match it to the overlay on fork main.
+    const wasPublished = (prior: FetchPriority) =>
+        prior.published === true ||
+        (prior.overlay === publishedOverlay && previouslyMirrored.get(prior.number) === prior.head);
     const reservedPaths = new Set<string>();
     let tree = baseline;
     const overlayPaths = new Map<string, SizedPath>();
@@ -808,9 +815,13 @@ export function prepareSync(
                 const prior = previousPriorities.get(pull.number);
                 // Keep conflict priority for an unchanged, validated head until it can be checked.
                 // Do not reserve any path against official main or restore unverified files.
-                if (item.reason === "fetchDeferred" && prior?.head === pull.head) {
+                if (
+                    item.reason === "fetchDeferred" &&
+                    prior?.head === pull.head &&
+                    wasPublished(prior)
+                ) {
                     for (const path of prior.paths) reservedPaths.add(path);
-                    fetchPriorities.push(prior);
+                    fetchPriorities.push({ ...prior, published: true });
                 }
                 throw item;
             }
@@ -894,6 +905,9 @@ export function prepareSync(
         }
         skipped.sort((a, b) => a.number - b.number);
         accepted.length = 0;
+        results.fetchPriorities = [...previousPriorities.values()]
+            .filter((prior) => plannedHeads.get(prior.number) === prior.head && wasPublished(prior))
+            .map((prior) => ({ ...prior, published: true }));
         return { base, upstream, ...results };
     }
     if (tree === baseTree && !newMain) return { base, upstream, ...results };
@@ -924,6 +938,12 @@ export function prepareSync(
     tree = git(dir, "write-tree").trim();
     if (expected?.tree && tree !== expected.tree) {
         throw new Error(`Rebuilt tree ${tree} does not match planned tree ${expected.tree}.`);
+    }
+    const candidateOverlay = fileId(dir, tree, OVERLAY);
+    if (candidateOverlay) {
+        for (const prior of fetchPriorities) {
+            if (!prior.published) prior.overlay = candidateOverlay;
+        }
     }
     if (tree === baseTree) return { base, upstream, ...results };
     console.log(`Candidate tree: ${tree}`);

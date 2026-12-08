@@ -6,7 +6,13 @@ export const VERDICT_ARTIFACT = "gallery-validation-v2";
 export const VERDICT_MAX_AGE_MS = 24 * 60 * 60_000;
 const MAX_STATE_BYTES = 4 * 1024 * 1024;
 export type ValidationResult = boolean | "deferred";
-export type FetchPriority = { number: number; head: string; paths: string[] };
+export type FetchPriority = {
+    number: number;
+    head: string;
+    paths: string[];
+    overlay?: string;
+    published?: true;
+};
 type Verdict = { passed: boolean; checkedAt: number };
 
 function readPriorities(value: unknown): FetchPriority[] {
@@ -17,6 +23,9 @@ function readPriorities(value: unknown): FetchPriority[] {
             item.number > 0 &&
             typeof item.head === "string" &&
             /^[0-9a-f]{40}$/.test(item.head) &&
+            (item.overlay === undefined ||
+                (typeof item.overlay === "string" && /^[0-9a-f]{40}$/.test(item.overlay))) &&
+            (item.published === undefined || item.published === true) &&
             Array.isArray(item.paths) &&
             item.paths.every((path: unknown) => typeof path === "string" && !path.includes("\0")),
     );
