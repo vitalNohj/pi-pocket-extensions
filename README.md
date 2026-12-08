@@ -37,10 +37,10 @@ A theme runs no code, and Pi Pocket's theme check stops it from loading files fr
 `vitalNohj/pi-pocket-extensions/main`. It keeps the fork's entries and history, and includes
 upstream removals and revocations. It also tries open pull requests against upstream `main`
 from oldest to newest. A pull request can add or update entries and carry conflict-free Markdown.
-The fork keeps its own entry if the names clash. The sync bounds each Git fetch and checks the
-submission's history, paths and file types before downloading its file contents. A refused
-pull request does not stop another one from being included. The sync lists skipped submissions
-and their reasons in one issue in this fork. It does not write to Tanner's gallery.
+The fork keeps its own entry if the names clash. The sync limits each Git fetch and the total
+fetch time for open submissions. It checks a submission's history, paths and file types before
+downloading its file contents. The sync lists skipped submissions and their reasons in one
+issue in this fork. It does not write to Tanner's gallery.
 
 The publication includes a regenerated `index.json`. For each run, the sync removes the previous
 pending changes before it merges upstream `main` and tries the current pull request heads.
@@ -55,10 +55,11 @@ the merged main catalog, then checks all entry metadata and loads the changed en
 eligible pull request. It runs those checks in fresh containers with no write access to the fork.
 It reports submissions that the run did not have time to validate. If a deferred recheck would
 otherwise drop a submission at the same head, the sync keeps the exact published version if the
-validator and Pi Pocket have not changed and the version still fits the new catalog. Otherwise it
-keeps the current catalog. The sync also keeps the current catalog if it cannot fetch a head that
-has not changed since publication. A later run reuses results from this workflow only for identical
-validation inputs. It rechecks results after 24 hours.
+validator and Pi Pocket have not changed and the version still fits the new catalog. Otherwise a
+validation deferral can keep the current catalog only if upstream `main` and all published heads
+are unchanged. Fetch failures and fetch deferrals do not block official updates or removals.
+A later run reuses results from this workflow only for identical validation inputs. It rechecks
+results after 24 hours.
 A separate job rebuilds the validated Git tree without loading extensions and checks that the
 source heads did not change. Both jobs take their tools and schemas from the trusted fork revision, not from the
 candidate checkout.

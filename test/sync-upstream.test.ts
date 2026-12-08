@@ -810,6 +810,50 @@ test("an unavailable head does not stop the sync from including a clean neighbor
     assert.deepEqual(plan.accepted, [clean]);
 });
 
+test("an unavailable mirrored head cannot block an official revocation", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(29, (dir) => g.entry(dir, "mirrored-clock"));
+    assert.deepEqual(syncPulls(g, [pull]).accepted, [pull]);
+
+    git(g.remotes.upstream, "update-ref", "-d", `refs/pull/${pull.number}/head`);
+    const revoked = { commit: "f".repeat(40), reason: "Archived version" };
+    g.change("upstream", (dir) => {
+        g.entry(dir, "acme-clock", (entry) => {
+            entry.revoked = [revoked];
+        });
+    });
+    const plan = syncPulls(g, [pull]);
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "fetch" }]);
+    assert.deepEqual(
+        forkIndex(g).map(({ name }) => name),
+        ["acme-clock"],
+    );
+    assert.deepEqual(forkIndex(g)[0]!.revoked, [revoked]);
+});
+
+test("the shared fetch budget defers open submissions but still builds official updates", (t) => {
+    const g = gallery(t);
+    g.change("upstream", (dir) => g.entry(dir, "official-clock"));
+    const first = g.pull(30, (dir) => g.entry(dir, "first-clock"));
+    const second = g.pull(31, (dir) => g.entry(dir, "second-clock"));
+    const dir = g.checkout();
+    const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+        open: [first, second],
+        validator: fixtureValidator,
+        fetchBudgetMs: 0,
+        validate: () => true,
+    });
+    assert.deepEqual(plan.skipped, [
+        { number: first.number, reason: "fetchDeferred" },
+        { number: second.number, reason: "fetchDeferred" },
+    ]);
+    assert.deepEqual(plan.accepted, []);
+    assert.ok(plan.tree);
+    assert.ok(git(dir, "ls-tree", plan.tree, "entries/official-clock.json"));
+    assert.equal(git(dir, "ls-tree", plan.tree, "entries/first-clock.json"), "");
+    assert.equal(git(dir, "for-each-ref", "refs/gallery-pulls"), "");
+});
+
 test("a load-test failure skips only the failed pull request", (t) => {
     const g = gallery(t);
     const bad = g.pull(9, (dir) =>
@@ -924,8 +968,11 @@ test("deferring a recheck retains the published version and still removes a clos
     const pull = g.pull(18, (dir) => g.entry(dir, "mirrored-clock"));
     const neighbor = g.pull(22, (dir) => g.entry(dir, "closed-clock"));
     assert.ok(syncPulls(g, [pull, neighbor]).tree);
-    const upgraded = syncPulls(g, [pull], Date.now(), "b".repeat(64));
-    assert.deepEqual(upgraded.skipped, [{ number: pull.number, reason: "deferred" }]);
+    const upgraded = syncPulls(g, [pull, neighbor], Date.now(), "b".repeat(64));
+    assert.deepEqual(upgraded.skipped, [
+        { number: pull.number, reason: "deferred" },
+        { number: neighbor.number, reason: "deferred" },
+    ]);
     assert.equal(upgraded.tree, undefined);
     const plan = syncPulls(g, [pull], Date.now());
     assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "retained" }]);
@@ -936,6 +983,20 @@ test("deferring a recheck retains the published version and still removes a clos
         ["acme-clock", "mirrored-clock"],
     );
     assert.equal(syncPulls(g, [pull], Date.now()).tree, undefined);
+});
+
+test("a deferred load recheck cannot block upstream main after a validator change", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(32, (dir) => g.entry(dir, "mirrored-clock"));
+    assert.ok(syncPulls(g, [pull]).tree);
+    g.change("upstream", (dir) => g.entry(dir, "official-clock"));
+    const plan = syncPulls(g, [pull], Date.now(), "b".repeat(64));
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "deferred" }]);
+    assert.ok(plan.tree);
+    assert.deepEqual(
+        forkIndex(g).map(({ name }) => name),
+        ["acme-clock", "official-clock"],
+    );
 });
 
 test(

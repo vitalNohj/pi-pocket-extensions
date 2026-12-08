@@ -42,6 +42,9 @@ export const OVERLAY_MAX_BYTES = 4 * 1024 * 1024;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 const PULL_OBJECT_MAX_BYTES = 16 * 1024 * 1024;
 const PULL_FETCH_SECONDS = 20;
+const PULL_FETCH_CLEANUP_SECONDS = 2;
+const VALIDATE_FETCH_BUDGET_MS = 150_000;
+const PUBLISH_FETCH_BUDGET_MS = 240_000;
 const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" };
 const GIT_OPTIONS = [
     "--no-replace-objects",
@@ -73,7 +76,10 @@ type Heads = { base: string; upstream: string };
 export type Candidate = Heads & { tree: string };
 type Expected = { upstream: string; tree?: string };
 type Validation = (dir: string, only?: string[]) => ValidationResult;
-type PullSync = { open: Pull[]; validator: string } & ({ validate: Validation } | { replay: true });
+type FetchObjects = (wants: string[], blobs?: boolean) => void;
+type PullSync = { open: Pull[]; validator: string; fetchBudgetMs?: number } & (
+    { validate: Validation } | { replay: true }
+);
 type OverlayHeader = { format: 1; pulls: Pull[]; validator?: string; deleted?: string[] };
 // Store the exact preimage, not just its object ID: a merged Markdown blob may not be in history.
 type OverlayPath = { path: string; before: string | null; after: string | null };
@@ -483,7 +489,7 @@ function fetchPullPack(dir: string, remote: string, wants: string[], blobs = fal
     const result = spawnSync(
         "timeout",
         [
-            "--kill-after=2s",
+            `--kill-after=${PULL_FETCH_CLEANUP_SECONDS}s`,
             `${PULL_FETCH_SECONDS}s`,
             "prlimit",
             `--fsize=${PULL_OBJECT_MAX_BYTES}`,
@@ -530,9 +536,27 @@ function fetchPullPack(dir: string, remote: string, wants: string[], blobs = fal
     );
 }
 
-function fetchPullHead(dir: string, remote: string, { number, head }: Pull) {
+function pullFetcher(dir: string, remote: string, budgetMs: number): FetchObjects {
+    // Charge both filtered head fetches and file fetches, but not local checks or validation.
+    // The writer gets extra time to replay the validated subset on a different runner.
+    let remaining = budgetMs;
+    const maxFetchMs = (PULL_FETCH_SECONDS + PULL_FETCH_CLEANUP_SECONDS) * 1000;
+    return (wants, blobs) => {
+        if (remaining < maxFetchMs) {
+            throw new Refusal("fetchDeferred", "The run reached its Git fetch time budget.");
+        }
+        const started = performance.now();
+        try {
+            fetchPullPack(dir, remote, wants, blobs);
+        } finally {
+            remaining -= performance.now() - started;
+        }
+    };
+}
+
+function fetchPullHead(dir: string, fetchObjects: FetchObjects, { number, head }: Pull) {
     const ref = `refs/gallery-pulls/${number}`;
-    fetchPullPack(dir, remote, [`+refs/pull/${number}/head:${ref}`]);
+    fetchObjects([`+refs/pull/${number}/head:${ref}`]);
     if (git(dir, "rev-parse", "--verify", `${ref}^{commit}`).trim() !== head) {
         throw new Error(`${pullUrl(number)} changed after planning. Start a new run.`);
     }
@@ -584,7 +608,7 @@ function revocationRecords(dir: string, tree: string, path: string): Map<string,
 
 function mergePull(
     dir: string,
-    remote: string,
+    fetchObjects: FetchObjects,
     tree: string,
     upstream: string,
     head: string,
@@ -620,7 +644,7 @@ function mergePull(
     // The ancestor and current tree are local. Fetch only the missing, in-scope head blobs.
     const missing = missingPullBlobs(dir, blobs);
     if (missing.length) {
-        fetchPullPack(dir, remote, missing, true);
+        fetchObjects(missing, true);
         if (missingPullBlobs(dir, blobs).length) {
             throw new Refusal("fetch", "The upstream pack did not contain the requested files.");
         }
@@ -669,6 +693,16 @@ export function prepareSync(
     const newMain = !contains(dir, base, upstream);
     const baseline = newMain ? mergeMain(dir, heads, clean) : clean;
     const open = pullSync?.open ?? [];
+    const plannedHeads = new Map(open.map(({ number, head }) => [number, head]));
+    // A deferred recheck must not hold official updates, closures, or changed heads back.
+    const canHold =
+        !newMain && mirrored.every(({ number, head }) => plannedHeads.get(number) === head);
+    const fetchObjects = pullFetcher(
+        dir,
+        remotes.upstream,
+        pullSync?.fetchBudgetMs ??
+            (pullSync && "replay" in pullSync ? PUBLISH_FETCH_BUDGET_MS : VALIDATE_FETCH_BUDGET_MS),
+    );
     const accepted: Pull[] = [];
     const skipped: Skip[] = [];
     const results = pullSync ? { accepted, skipped } : {};
@@ -703,10 +737,10 @@ export function prepareSync(
     for (const pull of open) {
         const url = pullUrl(pull.number);
         try {
-            fetchPullHead(dir, remotes.upstream, pull);
+            fetchPullHead(dir, fetchObjects, pull);
             const merged = mergePull(
                 dir,
-                remotes.upstream,
+                fetchObjects,
                 tree,
                 upstream,
                 pull.head,
@@ -773,7 +807,8 @@ export function prepareSync(
             console.log(`Skipped ${url}: ${refusal.message}`);
             skipped.push({ number: pull.number, reason: refusal.reason });
             if (
-                (refusal.reason === "deferred" || refusal.reason === "fetch") &&
+                canHold &&
+                refusal.reason === "deferred" &&
                 previouslyMirrored.get(pull.number) === pull.head
             ) {
                 holdPublication = true;
@@ -782,9 +817,7 @@ export function prepareSync(
     }
 
     if (holdPublication) {
-        console.log(
-            "Keep the last published catalog: an unchanged mirrored head could not be rechecked.",
-        );
+        console.log("Keep the last published catalog: an unchanged mirrored head was deferred.");
         for (const { number, head } of accepted) {
             if (previouslyMirrored.get(number) !== head) {
                 skipped.push({ number, reason: "publicationDeferred" });
@@ -1049,7 +1082,10 @@ async function run() {
             },
         );
         memo.save(
-            result.skipped!.some(({ reason }) => reason === "deferred" || reason === "retained"),
+            result.skipped!.some(
+                ({ reason }) =>
+                    reason === "deferred" || reason === "retained" || reason === "fetchDeferred",
+            ),
         );
         output({
             tree: result.tree ?? "",
