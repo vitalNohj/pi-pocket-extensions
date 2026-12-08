@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { Pull } from "../scripts/sync-github.ts";
 import { prepareSync, publishSync } from "../scripts/sync-upstream.ts";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
@@ -144,8 +145,15 @@ function gallery(t: TestContext, initial = ["acme-clock"]) {
         git(dir, "push", "-q", "origin", `HEAD:${main}`);
         return revision;
     };
+    const pull = (number: number, edit: (dir: string) => void): Pull => {
+        const dir = checkout("upstream");
+        edit(dir);
+        const revision = commit(dir, "Submit an upstream change");
+        git(dir, "push", "-q", "origin", `+HEAD:refs/pull/${number}/head`);
+        return { number, head: revision };
+    };
     const plan = (dir = checkout()) => prepareSync(dir, remotes, head(dir));
-    return { checkout, change, entry, local, plan, remotes, start };
+    return { checkout, change, entry, local, plan, pull, remotes, start };
 }
 
 type Gallery = ReturnType<typeof gallery>;
@@ -193,7 +201,7 @@ function sync(g: Gallery) {
     return JSON.parse(index) as { repo: string; extensions: Entry[] };
 }
 
-function refuses(g: Gallery, reason: RegExp, attempt = () => g.plan()) {
+function refuses(g: Gallery, reason: RegExp, attempt: () => unknown = () => g.plan()) {
     const before = head(g.remotes.fork);
     assert.throws(attempt, reason);
     assert.equal(head(g.remotes.fork), before, "Refusing a sync must not change fork main");
@@ -375,16 +383,19 @@ for (const update of ["listing", "revocation"]) {
         });
         const result = publishDocumentation(g);
         assert.equal(readFileSync(join(result, "README.md"), "utf8"), "New upstream overview\n");
-        assert.equal(readFileSync(join(result, "docs/guides/start.md"), "utf8"), "New upstream guide\n");
+        assert.equal(
+            readFileSync(join(result, "docs/guides/start.md"), "utf8"),
+            "New upstream guide\n",
+        );
         assert.equal(readFileSync(join(result, "docs/fork.md"), "utf8"), "Fork guide\n");
         const index = JSON.parse(readFileSync(join(result, "index.json"), "utf8")) as {
             extensions: Entry[];
         };
         if (update === "listing") {
-            assert.deepEqual(index.extensions.map((entry) => entry.name), [
-                "acme-clock",
-                "new-clock",
-            ]);
+            assert.deepEqual(
+                index.extensions.map((entry) => entry.name),
+                ["acme-clock", "new-clock"],
+            );
         } else assert.deepEqual(index.extensions[0].revoked, [revoked]);
     });
 }
@@ -459,7 +470,10 @@ test("non-catalog upstream workflow history is refused even after a reversion", 
 test("an unreviewed schema change blocks a later revocation", (t) => {
     const g = gallery(t);
     g.change("fork", (dir) => g.entry(dir, "fork-clock"));
-    const schema = { $schema: "https://json-schema.org/draft/2020-12/schema", $comment: "Upstream clarification" };
+    const schema = {
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        $comment: "Upstream clarification",
+    };
     g.change("upstream", (dir) => {
         mkdirSync(join(dir, "schema"));
         writeFileSync(join(dir, "schema/entry.schema.json"), JSON.stringify(schema));
@@ -469,15 +483,20 @@ test("an unreviewed schema change blocks a later revocation", (t) => {
     git(oracle, "merge-tree", "--write-tree", "HEAD", "FETCH_HEAD");
     refuses(g, /Upstream history changes paths outside catalog and documentation/);
     const revoked = { commit: template.source.commit, reason: "Withdrawn upstream" };
-    g.change("upstream", (dir) => g.entry(dir, "acme-clock", (entry) => {
-        entry.revoked = [revoked];
-    }));
+    g.change("upstream", (dir) =>
+        g.entry(dir, "acme-clock", (entry) => {
+            entry.revoked = [revoked];
+        }),
+    );
     refuses(g, /Upstream history changes paths outside catalog and documentation/);
 });
 
 test("candidate source cannot replace the running sync tools", (t) => {
     const g = gallery(t);
-    assert.throws(() => prepareSync(repo, g.remotes, g.start), /separate from the trusted sync tools/);
+    assert.throws(
+        () => prepareSync(repo, g.remotes, g.start),
+        /separate from the trusted sync tools/,
+    );
 });
 
 for (const path of [".github", ".github/gallery-upstream"]) {
@@ -567,5 +586,227 @@ test("the push checks the advertised head even if a concurrent change would stil
     git(g.remotes.fork, "update-ref", main, g.start, candidate.base);
     refuses(g, /Refusing push: expected fork main at/, () =>
         publishSync(writer, g.remotes.fork, candidate),
+    );
+});
+
+function syncPulls(g: Gallery, open: Pull[]) {
+    const upstream = head(g.remotes.upstream);
+    const planner = g.checkout();
+    const plan = prepareSync(planner, g.remotes, head(planner), undefined, {
+        open,
+        validate: (dir, only) => {
+            const result = run(
+                dir,
+                process.execPath,
+                join(repo, "scripts/validate.ts"),
+                "--pocket",
+                pocket,
+                "--entries",
+                "entries",
+                "--local",
+                g.local,
+                ...(only?.flatMap((name) => ["--only", name]) ?? []),
+            );
+            if (result.status !== 0) console.log(result.stderr + result.stdout);
+            return result.status === 0;
+        },
+    });
+    if (plan.tree) {
+        const writer = g.checkout();
+        const replay = prepareSync(writer, g.remotes, plan.base, plan, {
+            open: plan.accepted!,
+            replay: true,
+        });
+        assert.equal(replay.tree, plan.tree);
+        assert.deepEqual(replay.accepted, plan.accepted);
+        const published = publishSync(writer, g.remotes.fork, { ...plan, tree: plan.tree });
+        assert.equal(git(g.remotes.fork, "rev-parse", `${published}^{tree}`), plan.tree);
+    }
+    assert.equal(head(g.remotes.upstream), upstream);
+    return plan;
+}
+
+function forkFile(g: Gallery, path: string): string {
+    return git(g.remotes.fork, "show", `${main}:${path}`);
+}
+
+function forkIndex(g: Gallery): Entry[] {
+    return (JSON.parse(forkFile(g, "index.json")) as { extensions: Entry[] }).extensions;
+}
+
+test("a clean pull request carries its entry and Markdown, not its index or Git history", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(1, (dir) => {
+        g.entry(dir, "new-clock");
+        writeFileSync(join(dir, "docs/guides/start.md"), "The new clock\n");
+        writeFileSync(join(dir, "index.json"), "ignored; the index is rebuilt\n");
+    });
+    const first = syncPulls(g, [pull]);
+    assert.deepEqual(first.accepted, [pull]);
+    assert.deepEqual(first.skipped, []);
+    assert.deepEqual(
+        forkIndex(g).map((entry) => entry.name),
+        ["acme-clock", "new-clock"],
+    );
+    assert.equal(forkFile(g, "docs/guides/start.md"), "The new clock");
+    assert.equal(run(g.checkout(), "git", "cat-file", "-e", pull.head).status, 1);
+    assert.equal(syncPulls(g, [pull]).tree, undefined, "same snapshot does not publish again");
+});
+
+test("an updated pull request replaces its old catalog edit when main also advances", (t) => {
+    const g = gallery(t);
+    const update = (version: string) =>
+        g.pull(2, (dir) =>
+            g.entry(dir, "acme-clock", (entry) => {
+                entry.version = version;
+            }),
+        );
+    assert.deepEqual(syncPulls(g, [update("1.1.0")]).skipped, []);
+    assert.equal(forkIndex(g)[0]!.version, "1.1.0");
+    const upstream = g.change("upstream", (dir) => g.entry(dir, "official-clock"));
+    const refreshed = update("1.2.0");
+    const plan = syncPulls(g, [refreshed]);
+    assert.deepEqual(plan.accepted, [refreshed]);
+    assert.equal(forkFile(g, ".github/gallery-upstream"), upstream);
+    assert.deepEqual(
+        forkIndex(g).map(({ name, version }) => [name, version]),
+        [
+            ["acme-clock", "1.2.0"],
+            ["official-clock", template.version],
+        ],
+    );
+});
+
+test("closing without merging removes additions and restores the preimages of edits and deletions", (t) => {
+    const g = gallery(t);
+    const submission = g.pull(3, (dir) => {
+        g.entry(dir, "pending-clock");
+        g.entry(dir, "acme-clock", (entry) => {
+            entry.version = "1.1.0";
+        });
+        rmSync(join(dir, "docs/guides/start.md"));
+    });
+    assert.deepEqual(syncPulls(g, [submission]).accepted, [submission]);
+    assert.equal(forkIndex(g).length, 2);
+    assert.notEqual(
+        run(g.remotes.fork, "git", "cat-file", "-e", `${main}:docs/guides/start.md`).status,
+        0,
+    );
+    assert.ok(syncPulls(g, []).tree);
+    assert.deepEqual(
+        forkIndex(g).map(({ name, version }) => [name, version]),
+        [["acme-clock", template.version]],
+    );
+    assert.equal(forkFile(g, "docs/guides/start.md"), "Getting started");
+    assert.notEqual(
+        run(g.remotes.fork, "git", "cat-file", "-e", `${main}:.github/gallery-pulls.json`).status,
+        0,
+    );
+    assert.equal(syncPulls(g, []).tree, undefined);
+});
+
+test("a fork name clash skips that pull request but does not stop a clean neighbor", (t) => {
+    const g = gallery(t);
+    g.change("fork", (dir) =>
+        g.entry(dir, "fork-clock", (entry) => {
+            entry.title = "Fork clock";
+        }),
+    );
+    const clash = g.pull(4, (dir) =>
+        g.entry(dir, "fork-clock", (entry) => {
+            entry.title = "Other clock";
+        }),
+    );
+    const clean = g.pull(5, (dir) => g.entry(dir, "another-clock"));
+    const plan = syncPulls(g, [clash, clean]);
+    assert.deepEqual(plan.skipped, [{ number: clash.number, reason: "fork" }]);
+    assert.deepEqual(plan.accepted, [clean]);
+    assert.equal(forkIndex(g).find((entry) => entry.name === "fork-clock")!.title, "Fork clock");
+});
+
+test("fork edits to a mirrored entry win on update and survive closure", (t) => {
+    const g = gallery(t);
+    const pull = () => g.pull(6, (dir) => g.entry(dir, "taken-clock"));
+    syncPulls(g, [pull()]);
+    g.change("fork", (dir) =>
+        g.entry(dir, "taken-clock", (entry) => {
+            entry.title = "Fork edit";
+        }),
+    );
+    const next = pull();
+    assert.deepEqual(syncPulls(g, [next]).skipped, [{ number: next.number, reason: "fork" }]);
+    syncPulls(g, []);
+    assert.equal(forkIndex(g).find((entry) => entry.name === "taken-clock")!.title, "Fork edit");
+});
+
+test("a Markdown conflict skips the whole submission without changing the fork", (t) => {
+    const g = gallery(t);
+    g.change("fork", (dir) => writeFileSync(join(dir, "README.md"), "Fork change\n"));
+    const pull = g.pull(7, (dir) => {
+        g.entry(dir, "conflicting-clock");
+        writeFileSync(join(dir, "README.md"), "Pending change\n");
+    });
+    const plan = syncPulls(g, [pull]);
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "conflict" }]);
+    assert.equal(plan.tree, undefined);
+    assert.equal(forkFile(g, "README.md"), "Fork change");
+});
+
+test("a pull request that touches scripts is refused even when it reverts the change", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(8, (dir) => {
+        mkdirSync(join(dir, "scripts"));
+        const path = join(dir, "scripts/validate.ts");
+        writeFileSync(path, "A script that requires maintainer review\n");
+        commit(dir, "Edit a script");
+        rmSync(path);
+        g.entry(dir, "unreviewed-clock");
+    });
+    const plan = syncPulls(g, [pull]);
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "scope" }]);
+    assert.deepEqual(plan.accepted, []);
+    assert.equal(forkIndex(g).length, 1);
+});
+
+test("a load-test failure skips only the failed pull request", (t) => {
+    const g = gallery(t);
+    const bad = g.pull(9, (dir) =>
+        g.entry(dir, "invalid-clock", (entry) => {
+            entry.declares.readOnlyTools = [];
+        }),
+    );
+    const good = g.pull(10, (dir) => g.entry(dir, "valid-clock"));
+    const plan = syncPulls(g, [bad, good]);
+    assert.deepEqual(plan.skipped, [{ number: bad.number, reason: "validation" }]);
+    assert.deepEqual(plan.accepted, [good]);
+    assert.deepEqual(
+        forkIndex(g).map((entry) => entry.name),
+        ["acme-clock", "valid-clock"],
+    );
+});
+
+test("after an upstream merge the official entry replaces the previously mirrored version", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(11, (dir) => g.entry(dir, "promoted-clock"));
+    syncPulls(g, [pull]);
+    g.change("upstream", (dir) =>
+        g.entry(dir, "promoted-clock", (entry) => {
+            entry.version = "1.1.0";
+        }),
+    );
+    syncPulls(g, []);
+    assert.equal(forkIndex(g).find((entry) => entry.name === "promoted-clock")!.version, "1.1.0");
+});
+
+test("a moved pull request head after planning refuses the stale snapshot", (t) => {
+    const g = gallery(t);
+    const stale = g.pull(12, (dir) => g.entry(dir, "stale-clock"));
+    g.pull(12, (dir) => g.entry(dir, "updated-clock"));
+    const writer = g.checkout();
+    refuses(g, /changed after planning/, () =>
+        prepareSync(writer, g.remotes, head(writer), undefined, {
+            open: [stale],
+            replay: true,
+        }),
     );
 });

@@ -1,50 +1,86 @@
-/** Prepare the same merge tree on independent runners; publish only the tree from the trusted plan. */
+/** Merge upstream main, then rebuild the catalog overlay from its current open pull requests. */
 import { execFileSync, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
     accessSync,
     appendFileSync,
     constants,
     mkdirSync,
+    mkdtempSync,
     readFileSync,
+    rmSync,
     writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+    FORK,
+    UPSTREAM,
+    listOpenPulls,
+    objectId,
+    parsePulls,
+    parseSkips,
+    pullUrl,
+    reportSkips,
+    type Pull,
+    type Skip,
+} from "./sync-github.ts";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
-const FORK = "vitalNohj/pi-pocket-extensions";
 const REMOTES = {
     fork: `https://github.com/${FORK}.git`,
-    upstream: "https://github.com/TannerMidd/pi-pocket-extensions.git",
+    upstream: `https://github.com/${UPSTREAM}.git`,
 };
 const MAIN = "refs/heads/main";
 const CHECKPOINT = ".github/gallery-upstream";
+const OVERLAY = ".github/gallery-pulls.json";
 const ENTRY_PATH = /^entries\/[a-z0-9][a-z0-9_-]{1,63}\.json$/;
+const BOT = [
+    "-c",
+    "user.name=github-actions[bot]",
+    "-c",
+    "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+];
+
+export const VALIDATOR_IMAGE =
+    "node:24.21.0-bookworm@sha256:3d27e5c11e5786e309ec3e03f93ae536eb36e6e5eb3714d5eb3300a36157add0";
 
 type Remotes = typeof REMOTES;
 type Heads = { base: string; upstream: string };
 export type Candidate = Heads & { tree: string };
+type Expected = { upstream: string; tree?: string };
+type Validation = (dir: string, only?: string[]) => boolean;
+type PullSync = { open: Pull[] } & ({ validate: Validation } | { replay: true });
+// Store the exact preimage, not just its object ID: a merged Markdown blob may not be in history.
+type OverlayPath = { path: string; before: string | null; after: string | null };
 
-function objectId(value: string | undefined, description: string): string {
-    if (value === undefined || !/^[0-9a-f]{40}$/.test(value)) {
-        throw new Error(`Expected a full Git object ID for ${description}.`);
+class Refusal extends Error {
+    readonly reason: Skip["reason"];
+    constructor(reason: Skip["reason"], detail: string) {
+        super(detail);
+        this.reason = reason;
     }
-
-    return value;
 }
 
-function gitResult(dir: string, args: string[], env?: NodeJS.ProcessEnv) {
+function gitResult(dir: string, args: string[], env?: NodeJS.ProcessEnv, input?: string | Buffer) {
     const result = spawnSync(
         "git",
-        ["--no-replace-objects", "-c", "http.followRedirects=false", ...args],
+        [
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "-c",
+            "http.followRedirects=false",
+            ...args,
+        ],
         {
             cwd: dir,
             env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
+            input,
             encoding: "utf8",
             maxBuffer: 16 * 1024 * 1024,
         },
     );
-
     if (result.error) throw result.error;
     return result;
 }
@@ -55,7 +91,6 @@ function gitOutput(result: SpawnSyncReturns<string>, operation: string): string 
             `Git ${operation} failed: ${result.stderr.trim() || result.signal || result.status}.`,
         );
     }
-
     return result.stdout;
 }
 
@@ -89,32 +124,156 @@ function documentationPath(path: string): boolean {
     );
 }
 
-function checkPaths(paths: string, description: string) {
-    const disallowed = paths.split("\0").filter(
-        (path) => path && !catalogPath(path) && !documentationPath(path),
-    );
+function checkPaths(paths: string[], description: string) {
+    const disallowed = paths.filter((path) => !catalogPath(path) && !documentationPath(path));
     if (disallowed.length) {
-        throw new Error(
+        throw new Refusal(
+            "scope",
             `${description} changes paths outside catalog and documentation: ${JSON.stringify(disallowed)}. Review them by hand.`,
         );
     }
 }
 
-/** In a clean checkout at the event SHA, fetch main from both repositories and stage a candidate. */
-export function prepareSync(
-    dir: string,
-    remotes: Remotes,
-    eventBase: string,
-    expected?: Pick<Candidate, "upstream" | "tree">,
-): Heads & { tree?: string } {
-    // Candidate source must never overwrite the tools used by the credentialed writer.
+function changedPaths(dir: string, from: string, to: string): string[] {
+    return git(dir, "diff", "--name-only", "-z", "--no-renames", from, to)
+        .split("\0")
+        .filter(Boolean);
+}
+
+function checkHistory(dir: string, from: string, to: string, description: string) {
+    // A reverted source edit still requires review. Inspect every new commit including merges.
+    const paths = git(
+        dir,
+        "log",
+        "--format=",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "-m",
+        `${from}..${to}`,
+    );
+    checkPaths(paths.split("\0").filter(Boolean), description);
+}
+
+function fileId(dir: string, tree: string, path: string): string | null {
+    const record = git(dir, "ls-tree", "-z", tree, "--", path);
+    if (!record) return null;
+    const oid = /^100644 blob ([0-9a-f]{40})\t/.exec(record)?.[1];
+    if (!oid) {
+        throw new Refusal(
+            "scope",
+            `Sync path must be a regular, non-executable file: ${JSON.stringify(path)}.`,
+        );
+    }
+    return oid;
+}
+
+function checkModes(dir: string, tree: string) {
+    // The sync writes these files itself. Neither they nor their parent may redirect a write.
+    const github = git(dir, "ls-tree", tree, "--", ".github");
+    if (github && !github.startsWith("040000 tree ")) {
+        throw new Error("The sync checkpoint must be a regular file in a directory.");
+    }
+    fileId(dir, tree, CHECKPOINT);
+    fileId(dir, tree, OVERLAY);
+    for (const item of git(
+        dir,
+        "ls-tree",
+        "-rz",
+        tree,
+        "--",
+        "entries",
+        "index.json",
+        "README.md",
+        "CONTRIBUTING.md",
+        "docs",
+    ).split("\0")) {
+        if (!item) continue;
+        const path = item.slice(item.indexOf("\t") + 1);
+        if (path.startsWith("docs/") && !documentationPath(path)) continue;
+        if (
+            !item.startsWith("100644 blob ") ||
+            (!catalogPath(path) && !documentationPath(path) && path !== "entries/.gitkeep")
+        ) {
+            throw new Refusal(
+                "scope",
+                `Sync path must be a regular, non-executable file: ${JSON.stringify(path)}.`,
+            );
+        }
+    }
+}
+
+/** Edit a tree without touching the working copy or its index. */
+function editTree(dir: string, tree: string, changes: [string, string | null][]): string {
+    if (!changes.length) return git(dir, "rev-parse", `${tree}^{tree}`).trim();
+    const scratch = mkdtempSync(join(tmpdir(), "gallery-index-"));
+    const env = { GIT_INDEX_FILE: join(scratch, "index") };
+    try {
+        gitOutput(gitResult(dir, ["read-tree", tree], env), "read-tree");
+        const input = changes
+            .map(([path, oid]) => `${oid ? `100644 ${oid}` : `0 ${"0".repeat(40)}`}\t${path}\0`)
+            .join("");
+        gitOutput(
+            gitResult(dir, ["update-index", "-z", "--index-info"], env, input),
+            "update-index",
+        );
+        return gitOutput(gitResult(dir, ["write-tree"], env), "write-tree").trim();
+    } finally {
+        rmSync(scratch, { recursive: true, force: true });
+    }
+}
+
+function hashBlob(dir: string, bytes: Buffer): string {
+    return gitOutput(
+        gitResult(dir, ["hash-object", "-w", "--stdin"], undefined, bytes),
+        "hash-object",
+    ).trim();
+}
+
+function readBlob(dir: string, oid: string): Buffer {
+    return execFileSync("git", ["--no-replace-objects", "cat-file", "blob", oid], {
+        cwd: dir,
+        maxBuffer: 16 * 1024 * 1024,
+    });
+}
+
+function withoutOverlay(dir: string, base: string): string {
+    const metadata = fileId(dir, base, OVERLAY);
+    if (!metadata) return git(dir, "rev-parse", `${base}^{tree}`).trim();
+    const overlay = JSON.parse(readBlob(dir, metadata).toString("utf8"));
+    if (overlay.format !== 1 || !Array.isArray(overlay.paths))
+        throw new Error("Invalid gallery overlay.");
+    const changes: [string, string | null][] = [[OVERLAY, null]];
+    const seen = new Set<string>();
+    for (const { path, before, after } of overlay.paths as OverlayPath[]) {
+        if (
+            typeof path !== "string" ||
+            (!ENTRY_PATH.test(path) && !documentationPath(path)) ||
+            seen.has(path) ||
+            (before !== null && typeof before !== "string")
+        ) {
+            throw new Error("Invalid path or preimage in the gallery overlay.");
+        }
+        seen.add(path);
+        const previous = after === null ? null : objectId(after, "overlay blob");
+        // An edit made on the fork after publication takes ownership of this path.
+        if (fileId(dir, base, path) === previous) {
+            changes.push([
+                path,
+                before === null ? null : hashBlob(dir, Buffer.from(before, "base64")),
+            ]);
+        }
+    }
+    return editTree(dir, base, changes);
+}
+
+function fetchHeads(dir: string, remotes: Remotes, eventBase: string, expected?: Expected) {
     if (resolve(dir) === resolve(REPO)) {
         throw new Error("The candidate checkout must be separate from the trusted sync tools.");
     }
     const base = fetchHead(dir, remotes.fork);
     const upstream = fetchHead(dir, remotes.upstream);
     console.log(`Fork main: ${base}\nUpstream main: ${upstream}`);
-
     if (base !== eventBase || git(dir, "rev-parse", "HEAD").trim() !== base) {
         throw new Error(`Fork main or checkout changed; expected ${eventBase}. Start a new run.`);
     }
@@ -126,8 +285,7 @@ export function prepareSync(
     if (git(dir, "status", "--porcelain") !== "") {
         throw new Error("The sync needs a clean checkout of fork main.");
     }
-
-    // Check before the no-op case: a rewind can point at a commit that the fork already contains.
+    // Check before the no-op case: a rewind can point at a commit the fork already contains.
     const checkpoint = objectId(
         git(dir, "show", `${base}:${CHECKPOINT}`).trim(),
         "upstream checkpoint",
@@ -140,81 +298,174 @@ export function prepareSync(
             `Upstream history changed: main no longer contains ${checkpoint}. Review the rewrite.`,
         );
     }
-    if (contains(dir, base, upstream)) {
-        console.log("Fork main already contains upstream main. Nothing to publish.");
-        return { base, upstream };
-    }
+    return { base, upstream, checkpoint };
+}
 
-    // Inspect every unaccepted commit, not just the net diff: a revert or later catalog
-    // update must not import unreviewed source history. Include merge-commit changes.
-    checkPaths(
-        git(dir, "log", "--format=", "--name-only", "-z", "--no-renames", "-m", `${base}..${upstream}`),
-        "Upstream history",
-    );
-
-    const merge = gitResult(dir, [
+function mergeTree(dir: string, ours: string, theirs: string, base?: string): string {
+    const result = gitResult(dir, [
+        ...(base ? ["-c", "merge.renames=false"] : []),
         "merge-tree",
         "--write-tree",
         "--name-only",
         "--no-messages",
         "-z",
-        base,
-        upstream,
+        ...(base ? [`--merge-base=${base}`] : []),
+        ours,
+        theirs,
     ]);
-    const [merged, ...rest] = (
-        merge.status === 1 ? merge.stdout : gitOutput(merge, "merge-tree")
+    const [tree, ...rest] = (
+        result.status === 1 ? result.stdout : gitOutput(result, "merge-tree")
     ).split("\0");
     const conflicts = rest.filter(Boolean);
-    if (merge.status === 1) {
+    if (result.status === 1) {
         if (conflicts.length !== 1 || conflicts[0] !== "index.json") {
-            throw new Error(
+            throw new Refusal(
+                "conflict",
                 `Catalog merge conflict: ${JSON.stringify(conflicts)}. Resolve it by hand.`,
             );
         }
         console.log("Only index.json conflicts. Rebuild it from the merged entries.");
     }
-    const mergedTree = objectId(merged, "merged tree");
-    checkPaths(
-        git(dir, "diff", "--name-only", "-z", "--no-renames", base, mergedTree),
-        "Merged tree",
+    return objectId(tree, "merged tree");
+}
+
+function mergeMain(dir: string, { base, upstream }: Heads, clean: string): string {
+    checkHistory(dir, base, upstream, "Upstream history");
+    // Give the stripped tree the fork's ancestry so Git still finds the normal upstream merge base.
+    const fork =
+        git(dir, "rev-parse", `${base}^{tree}`).trim() === clean
+            ? base
+            : git(
+                  dir,
+                  ...BOT,
+                  "commit-tree",
+                  clean,
+                  "-p",
+                  base,
+                  "-m",
+                  "Unoverlay gallery for merge",
+              ).trim();
+    const tree = mergeTree(dir, fork, upstream);
+    checkPaths(changedPaths(dir, clean, tree), "Merged tree");
+    return tree;
+}
+
+function fetchPullHeads(dir: string, remote: string, pulls: Pull[]) {
+    const ref = (number: number) => `refs/gallery-pulls/${number}`;
+    if (!pulls.length) return;
+    git(
+        dir,
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        remote,
+        ...pulls.map(({ number }) => `+refs/pull/${number}/head:${ref(number)}`),
     );
-    // The checkpoint is written below; neither it nor its parent may redirect that write.
-    const github = git(dir, "ls-tree", mergedTree, "--", ".github");
-    const checkpointFile = git(dir, "ls-tree", mergedTree, "--", CHECKPOINT);
-    if (
-        (github && !github.startsWith("040000 tree ")) ||
-        (checkpointFile && !checkpointFile.startsWith("100644 blob "))
-    ) {
-        throw new Error("The sync checkpoint must be a regular file in a directory.");
+    for (const { number, head } of pulls) {
+        if (git(dir, "rev-parse", "--verify", `${ref(number)}^{commit}`).trim() !== head) {
+            throw new Error(`${pullUrl(number)} changed after planning. Start a new run.`);
+        }
+    }
+}
+
+function mergePull(
+    dir: string,
+    tree: string,
+    upstream: string,
+    head: string,
+    forkEntries: Set<string>,
+) {
+    const result = gitResult(dir, ["merge-base", "--all", upstream, head]);
+    const ancestor = result.stdout.trim();
+    if (result.status === 1 || (result.status === 0 && ancestor.includes("\n"))) {
+        throw new Refusal(
+            "conflict",
+            "The pull request does not have a single merge base with upstream main.",
+        );
+    }
+    gitOutput(result, "merge-base");
+    checkHistory(dir, ancestor, head, "Pull request history");
+    const paths = changedPaths(dir, ancestor, head);
+    checkPaths(paths, "Pull request");
+    const entries = paths.filter((path) => ENTRY_PATH.test(path));
+    if (!entries.length) return; // Only submissions that add or update entries are candidates.
+    for (const path of paths) {
+        const blob = fileId(dir, head, path);
+        if (!ENTRY_PATH.test(path)) continue;
+        if (forkEntries.has(path)) throw new Refusal("fork", `The fork owns ${path}.`);
+        if (!blob) throw new Refusal("removal", `The pull request deletes ${path}.`);
+    }
+    const merged = mergeTree(dir, tree, head, ancestor);
+    const changes = changedPaths(dir, tree, merged);
+    checkPaths(changes, "Merged pull request");
+    checkModes(dir, merged);
+    const only = changes.filter((path) => ENTRY_PATH.test(path)).map((path) => path.slice(8, -5));
+    if (!only.length) return;
+    return { only, tree: editTree(dir, merged, [["index.json", fileId(dir, tree, "index.json")]]) };
+}
+
+/** In a clean checkout at the event SHA, build the main merge and try the open submissions in order. */
+export function prepareSync(
+    dir: string,
+    remotes: Remotes,
+    eventBase: string,
+    expected?: Expected,
+    pullSync?: PullSync,
+): Heads & { tree?: string; accepted?: Pull[]; skipped?: Skip[] } {
+    const heads = fetchHeads(dir, remotes, eventBase, expected);
+    const { base, upstream, checkpoint } = heads;
+    const baseTree = git(dir, "rev-parse", `${base}^{tree}`).trim();
+    const clean = withoutOverlay(dir, base);
+    const newMain = !contains(dir, base, upstream);
+    const baseline = newMain ? mergeMain(dir, heads, clean) : clean;
+    const open = pullSync?.open ?? [];
+    const accepted: Pull[] = [];
+    const skipped: Skip[] = [];
+    const results = pullSync ? { accepted, skipped } : {};
+    if (baseline === baseTree && !newMain && !open.length) {
+        return { base, upstream, ...results };
     }
 
-    for (const item of git(
-        dir,
-        "ls-tree",
-        "-rz",
-        mergedTree,
-        "--",
-        "entries",
-        "index.json",
-        "README.md",
-        "CONTRIBUTING.md",
-        "docs",
-    ).split("\0")) {
-        if (!item) continue;
-        const tab = item.indexOf("\t");
-        const path = item.slice(tab + 1);
-        if (path.startsWith("docs/") && !documentationPath(path)) continue;
-        if (
-            !item.startsWith("100644 blob ") ||
-            (!catalogPath(path) && !documentationPath(path) && path !== "entries/.gitkeep")
-        ) {
-            throw new Error(
-                `Sync path must be a regular, non-executable file: ${JSON.stringify(path)}.`,
-            );
+    checkModes(dir, baseline);
+    if (pullSync && "validate" in pullSync) {
+        git(dir, "read-tree", "--reset", "-u", baseline);
+        mkdirSync(join(dir, "entries"), { recursive: true });
+        if (!pullSync.validate(dir))
+            throw new Error("The catalog from upstream main and the fork failed validation.");
+    }
+    fetchPullHeads(dir, remotes.upstream, open);
+    const forkEntries = new Set(
+        changedPaths(dir, newMain ? checkpoint : upstream, clean).filter((path) =>
+            ENTRY_PATH.test(path),
+        ),
+    );
+    let tree = baseline;
+    for (const pull of open) {
+        const url = pullUrl(pull.number);
+        try {
+            const merged = mergePull(dir, tree, upstream, pull.head, forkEntries);
+            if (!merged) continue;
+            if (pullSync && "validate" in pullSync) {
+                git(dir, "read-tree", "--reset", "-u", merged.tree);
+                if (!pullSync.validate(dir, merged.only)) {
+                    throw new Refusal(
+                        "validation",
+                        "The fork's entry validator refused the change.",
+                    );
+                }
+            }
+            tree = merged.tree;
+            accepted.push(pull);
+            console.log(`Accepted ${url} at ${pull.head}.`);
+        } catch (error) {
+            if (!(error instanceof Refusal) || (pullSync && "replay" in pullSync)) throw error;
+            console.log(`Skipped ${url}: ${error.message}`);
+            skipped.push({ number: pull.number, reason: error.reason });
         }
     }
 
-    git(dir, "read-tree", "--reset", "-u", mergedTree);
+    if (tree === baseTree && !newMain) return { base, upstream, ...results };
+    git(dir, "read-tree", "--reset", "-u", tree);
     mkdirSync(join(dir, "entries"), { recursive: true });
     execFileSync(
         process.execPath,
@@ -230,16 +481,31 @@ export function prepareSync(
     mkdirSync(join(dir, ".github"), { recursive: true });
     writeFileSync(join(dir, CHECKPOINT), `${upstream}\n`);
     git(dir, "add", "--", "index.json", CHECKPOINT);
-    const tree = git(dir, "write-tree").trim();
-
-    if (expected && tree !== expected.tree) {
+    if (tree !== baseline) {
+        const paths: OverlayPath[] = changedPaths(dir, baseline, tree).map((path) => {
+            const oid = fileId(dir, baseline, path);
+            return {
+                path,
+                before: oid && readBlob(dir, oid).toString("base64"),
+                after: fileId(dir, tree, path),
+            };
+        });
+        writeFileSync(
+            join(dir, OVERLAY),
+            `${JSON.stringify({ format: 1, pulls: accepted, paths }, null, 4)}\n`,
+        );
+        git(dir, "add", "--", OVERLAY);
+    }
+    tree = git(dir, "write-tree").trim();
+    if (expected?.tree && tree !== expected.tree) {
         throw new Error(`Rebuilt tree ${tree} does not match planned tree ${expected.tree}.`);
     }
+    if (tree === baseTree) return { base, upstream, ...results };
     console.log(`Candidate tree: ${tree}`);
-    return { base, upstream, tree };
+    return { base, upstream, tree, ...results };
 }
 
-/** Update only fork main, with both exact commits as parents of the already reproduced tree. */
+/** Only the trusted writer calls this, without running any downloaded extension. */
 export function publishSync(
     dir: string,
     fork: string,
@@ -249,16 +515,12 @@ export function publishSync(
     const { base, upstream, tree } = candidate;
     const commit = git(
         dir,
-        "-c",
-        "user.name=github-actions[bot]",
-        "-c",
-        "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        ...BOT,
         "commit-tree",
         tree,
         "-p",
         base,
-        "-p",
-        upstream,
+        ...(contains(dir, base, upstream) ? [] : ["-p", upstream]),
         "-m",
         "Sync gallery from upstream",
     ).trim();
@@ -266,13 +528,11 @@ export function publishSync(
     accessSync(join(hooks, "pre-push"), constants.X_OK);
     const args = ["-c", `core.hooksPath=${hooks}`];
     const env: NodeJS.ProcessEnv = { GALLERY_EXPECTED_HEAD: base };
-
     if (token) {
         // Scope the token to the fixed fork URL, and do not persist it or put it on the command line.
         args.push(`--config-env=http.${fork}.extraheader=GALLERY_AUTH_HEADER`);
         env.GALLERY_AUTH_HEADER = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
     }
-
     // The hook compares the advertised old SHA. Git then checks it on the server and requires a fast-forward.
     args.push("push", "--no-follow-tags", fork, `${commit}:${MAIN}`);
     gitOutput(gitResult(dir, args, env), "push");
@@ -280,49 +540,163 @@ export function publishSync(
     return commit;
 }
 
-function run() {
-    const mode = process.argv[2];
-    if ((mode !== "plan" && mode !== "reproduce" && mode !== "publish") || !process.argv[3]) {
-        throw new Error("Use plan, reproduce, or publish with a separate candidate checkout.");
+function validateInContainer(dir: string, pocket: string, only?: string[]): boolean {
+    const name = `gallery-validate-${randomUUID()}`;
+    const result = spawnSync(
+        "docker",
+        [
+            "run",
+            "--rm",
+            "--pull=never",
+            "--name",
+            name,
+            "--user=65534:65534",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,mode=1777,size=512m",
+            "--workdir=/tmp",
+            "--env=HOME=/tmp",
+            "--pids-limit=256",
+            "--memory=3g",
+            "--cpus=2",
+            "--mount",
+            `type=bind,src=${resolve(REPO)},dst=/gallery,readonly`,
+            "--mount",
+            `type=bind,src=${pocket},dst=/pocket,readonly`,
+            "--mount",
+            `type=bind,src=${join(dir, "entries")},dst=/entries,readonly`,
+            VALIDATOR_IMAGE,
+            // Reserve Docker's own error codes for errors starting the container.
+            "sh",
+            "-c",
+            'node "$@" || exit 1',
+            "validator",
+            "/gallery/scripts/validate.ts",
+            "--pocket",
+            "/pocket",
+            "--entries",
+            "/entries",
+            ...(only?.flatMap((entry) => ["--only", entry]) ?? []),
+        ],
+        { encoding: "utf8", timeout: only ? 120_000 : 480_000, maxBuffer: 2 * 1024 * 1024 },
+    );
+    if (result.error) spawnSync("docker", ["rm", "-f", name], { stdio: "ignore", timeout: 15_000 });
+    // Extension output is diagnostic text, not GitHub Actions workflow commands.
+    const marker = randomUUID();
+    console.log(`::stop-commands::${marker}`);
+    console.log(result.stdout);
+    if (result.stderr) console.error(result.stderr);
+    if (result.error) console.error(result.error.message);
+    console.log(`::${marker}::`);
+    const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+    if (result.status === 125 || (result.error && code !== "ETIMEDOUT" && code !== "ENOBUFS")) {
+        throw new Error("The validation container could not run.");
     }
+    return result.status === 0;
+}
+
+function output(values: Record<string, string>) {
+    appendFileSync(
+        process.env.GITHUB_OUTPUT!,
+        Object.entries(values)
+            .map(([key, value]) => `${key}=${value}\n`)
+            .join(""),
+    );
+}
+
+async function run() {
+    const [mode, checkout, pocket] = process.argv.slice(2);
     if (process.env.GITHUB_REPOSITORY !== FORK || process.env.GITHUB_REF !== MAIN) {
         throw new Error(`The sync runs only on ${FORK} main.`);
     }
-
+    if (mode === "report") {
+        const token = process.env.GITHUB_TOKEN;
+        if (!token) throw new Error("The issue reporter needs its GitHub token.");
+        await reportSkips(parseSkips(JSON.parse(process.env.GALLERY_SKIPPED || "[]")), token);
+        return;
+    }
+    if (!checkout)
+        throw new Error("Use plan, validate, or publish with a separate candidate checkout.");
+    const dir = resolve(checkout);
     const base = objectId(process.env.GITHUB_SHA, "workflow base");
-    const expected =
-        mode === "plan"
-            ? undefined
-            : {
-                  upstream: objectId(process.env.GALLERY_UPSTREAM, "planned upstream"),
-                  tree: objectId(process.env.GALLERY_TREE, "planned tree"),
-              };
-    const dir = resolve(process.argv[3]);
-    const { upstream, tree } = prepareSync(dir, REMOTES, base, expected);
-
     if (mode === "plan") {
-        const output = process.env.GITHUB_OUTPUT!;
-        appendFileSync(output, `base=${base}\nupstream=${upstream}\ntree=${tree ?? ""}\n`);
-        if (tree) {
-            const workflow = readFileSync(join(REPO, ".github/workflows/validate.yml"), "utf8");
-            const ref = /^ {4}POCKET_REF: (v\d+\.\d+\.\d+)[ \t]*(?:#.*)?$/m.exec(workflow)?.[1];
-            if (!ref) throw new Error("Expected a pinned POCKET_REF release in validate.yml.");
-            appendFileSync(output, `pocket_ref=${ref}\n`);
-        }
+        const { upstream } = fetchHeads(dir, REMOTES, base);
+        const pulls = await listOpenPulls();
+        const workflow = readFileSync(join(REPO, ".github/workflows/validate.yml"), "utf8");
+        const ref = /^ {4}POCKET_REF: (v\d+\.\d+\.\d+)[ \t]*(?:#.*)?$/m.exec(workflow)?.[1];
+        if (!ref) throw new Error("Expected a pinned POCKET_REF release in validate.yml.");
+        output({
+            upstream,
+            pulls: JSON.stringify(pulls),
+            pocket_ref: ref,
+            image: VALIDATOR_IMAGE,
+            work: String(
+                !contains(dir, base, upstream) || !!fileId(dir, base, OVERLAY) || pulls.length > 0,
+            ),
+        });
         return;
     }
 
-    if (!tree) throw new Error("The plan had a tree, but there is nothing to publish now.");
+    const upstream = objectId(process.env.GALLERY_UPSTREAM, "planned upstream");
+    const pulls = parsePulls(JSON.parse(process.env.GALLERY_PULLS!));
+    if (mode === "validate" && pocket) {
+        const result = prepareSync(
+            dir,
+            REMOTES,
+            base,
+            { upstream },
+            {
+                open: pulls,
+                validate: (candidate, only) =>
+                    validateInContainer(candidate, resolve(pocket), only),
+            },
+        );
+        output({
+            tree: result.tree ?? "",
+            accepted: JSON.stringify(result.accepted),
+            skipped: JSON.stringify(result.skipped),
+        });
+        return;
+    }
     if (mode === "publish") {
         const token = process.env.GITHUB_TOKEN;
         if (!token) throw new Error("The publish step needs its GitHub token.");
+        if (JSON.stringify(await listOpenPulls()) !== JSON.stringify(pulls)) {
+            throw new Error(
+                "The open upstream pull requests changed after planning. Start a new run.",
+            );
+        }
+        const accepted = parsePulls(JSON.parse(process.env.GALLERY_ACCEPTED!));
+        if (
+            accepted.some(
+                (pull) =>
+                    !pulls.some(({ number, head }) => number === pull.number && head === pull.head),
+            )
+        ) {
+            throw new Error("An accepted pull request is not in the trusted plan.");
+        }
+        const tree = objectId(process.env.GALLERY_TREE, "validated tree");
+        const result = prepareSync(
+            dir,
+            REMOTES,
+            base,
+            { upstream, tree },
+            { open: accepted, replay: true },
+        );
+        if (result.tree !== tree || JSON.stringify(result.accepted) !== JSON.stringify(accepted)) {
+            throw new Error("The writer did not reproduce the validated pull requests and tree.");
+        }
         publishSync(dir, REMOTES.fork, { base, upstream, tree }, token);
+        return;
     }
+    throw new Error("Use plan, validate, publish, or report.");
 }
 
 if (import.meta.main) {
     try {
-        run();
+        await run();
     } catch (error) {
         console.error(`Sync refused: ${(error as Error).message}`);
         process.exitCode = 1;
