@@ -265,11 +265,15 @@ function overlayDelta(
     paths: Map<string, SizedPath>,
     size: number,
     pulls: Pull[],
+    deleted: string[],
 ) {
     const limit = () =>
         new Refusal("overlaySize", "The rollback record would exceed its size limit.");
     // The envelope has empty paths. Each record counts one extra byte for a separator.
-    const envelope = Buffer.byteLength(JSON.stringify({ format: 1, pulls, paths: [] })) + 1;
+    const envelope =
+        Buffer.byteLength(
+            JSON.stringify({ format: 1, pulls, paths: [], ...(deleted.length ? { deleted } : {}) }),
+        ) + 1;
     const edits = new Map<string, SizedPath | null>();
     // Remove all changed paths from the size first; the order of replacements must not matter.
     for (const path of changes) size -= paths.get(path)?.size ?? 0;
@@ -297,13 +301,30 @@ function overlayDelta(
     return { edits, size };
 }
 
-function withoutOverlay(dir: string, base: string): { tree: string; mirrored: Pull[] } {
+function withoutOverlay(dir: string, base: string) {
     const metadata = fileId(dir, base, OVERLAY);
-    if (!metadata) return { tree: git(dir, "rev-parse", `${base}^{tree}`).trim(), mirrored: [] };
+    const deleted = new Set<string>();
+    if (!metadata)
+        return {
+            tree: git(dir, "rev-parse", `${base}^{tree}`).trim(),
+            mirrored: [] as Pull[],
+            deleted,
+        };
     const overlay = JSON.parse(gitBytes(dir, "cat-file", "blob", metadata).toString("utf8"));
     if (overlay.format !== 1 || !Array.isArray(overlay.paths))
         throw new Error("Invalid gallery overlay.");
     const changes: [string, string | null][] = [[OVERLAY, null]];
+    if (overlay.deleted !== undefined) {
+        if (
+            !Array.isArray(overlay.deleted) ||
+            !overlay.deleted.every(
+                (path: unknown) => typeof path === "string" && ENTRY_PATH.test(path),
+            )
+        ) {
+            throw new Error("Invalid fork deletions in the gallery overlay.");
+        }
+        for (const path of overlay.deleted) deleted.add(path);
+    }
     const seen = new Set<string>();
     for (const { path, before, after } of overlay.paths as OverlayPath[]) {
         if (
@@ -319,6 +340,7 @@ function withoutOverlay(dir: string, base: string): { tree: string; mirrored: Pu
         const previous = after === null ? null : objectId(after, "overlay blob");
         // An edit made on the fork after publication takes ownership of this path.
         const record = treeRecord(dir, base, path);
+        if (previous && !record && ENTRY_PATH.test(path)) deleted.add(path);
         if (previous === null ? !!record : REGULAR_BLOB.exec(record)?.[1] !== previous) continue;
         if (before !== null) {
             const folders = path.split("/").slice(0, -1);
@@ -332,7 +354,7 @@ function withoutOverlay(dir: string, base: string): { tree: string; mirrored: Pu
         }
         changes.push([path, before === null ? null : hashBlob(dir, Buffer.from(before, "base64"))]);
     }
-    return { tree: editTree(dir, base, changes), mirrored: parsePulls(overlay.pulls) };
+    return { tree: editTree(dir, base, changes), mirrored: parsePulls(overlay.pulls), deleted };
 }
 
 function fetchHeads(dir: string, remotes: Remotes, eventBase: string, expected?: Expected) {
@@ -436,6 +458,19 @@ function fetchPullHeads(dir: string, remote: string, pulls: Pull[]) {
     }
 }
 
+function revokedCommits(dir: string, tree: string, path: string): string[] {
+    const oid = fileId(dir, tree, path);
+    if (!oid) return [];
+    try {
+        const entry = JSON.parse(gitBytes(dir, "cat-file", "blob", oid).toString("utf8"));
+        return Array.isArray(entry?.revoked)
+            ? entry.revoked.map((record: { commit: string }) => record?.commit)
+            : [];
+    } catch {
+        throw new Refusal("validation", `Cannot read the entry at ${path}.`);
+    }
+}
+
 function mergePull(
     dir: string,
     tree: string,
@@ -468,8 +503,21 @@ function mergePull(
     const merged = mergeTree(dir, tree, head, ancestor);
     const changes = changedPaths(dir, tree, merged);
     checkPaths(changes, "Merged pull request");
-    const only = changes.filter((path) => ENTRY_PATH.test(path)).map((path) => path.slice(8, -5));
-    if (!only.length) return;
+    const changedEntries = changes.filter((path) => ENTRY_PATH.test(path));
+    if (!changedEntries.length) return;
+    for (const path of changedEntries) {
+        const prior = revokedCommits(dir, tree, path);
+        if (prior.length) {
+            const after = new Set(revokedCommits(dir, merged, path));
+            if (prior.some((commit) => !after.has(commit))) {
+                throw new Refusal(
+                    "revocation",
+                    `The pull request removes a revocation from ${path}.`,
+                );
+            }
+        }
+    }
+    const only = changedEntries.map((path) => path.slice(8, -5));
     return {
         only,
         changes: changes.filter((path) => path !== "index.json"),
@@ -488,7 +536,7 @@ export function prepareSync(
     const heads = fetchHeads(dir, remotes, eventBase, expected);
     const { base, upstream, checkpoint } = heads;
     const baseTree = git(dir, "rev-parse", `${base}^{tree}`).trim();
-    const { tree: clean, mirrored } = withoutOverlay(dir, base);
+    const { tree: clean, mirrored, deleted } = withoutOverlay(dir, base);
     const previouslyMirrored = new Map(mirrored.map(({ number, head }) => [number, head]));
     const newMain = !contains(dir, base, upstream);
     const baseline = newMain ? mergeMain(dir, heads, clean) : clean;
@@ -508,11 +556,13 @@ export function prepareSync(
             throw new Error("The catalog from upstream main and the fork failed validation.");
     }
     fetchPullHeads(dir, remotes.upstream, open);
-    const forkEntries = new Set(
-        changedPaths(dir, newMain ? checkpoint : upstream, clean, "entries").filter((path) =>
+    const forkEntries = new Set([
+        ...changedPaths(dir, newMain ? checkpoint : upstream, clean, "entries").filter((path) =>
             ENTRY_PATH.test(path),
         ),
-    );
+        ...deleted,
+    ]);
+    const keepDeleted = [...deleted].filter((path) => !fileId(dir, baseline, path)).sort();
     let tree = baseline;
     const overlayPaths = new Map<string, SizedPath>();
     let overlaySize = 0;
@@ -530,21 +580,36 @@ export function prepareSync(
                 overlayPaths,
                 overlaySize,
                 [...accepted, pull],
+                keepDeleted,
             );
             if (pullSync && "validate" in pullSync) {
                 git(dir, "read-tree", "--reset", "-u", merged.tree);
                 const verdict = pullSync.validate(dir, merged.only);
                 if (verdict === "deferred") {
-                    throw new Refusal(
-                        "deferred",
-                        "The run reached its pull request validation time budget.",
+                    // Keep a previously validated copy, but only byte-for-byte and only if the new
+                    // combined catalog still passes metadata checks. New files need a load test.
+                    const unchanged =
+                        previouslyMirrored.get(pull.number) === pull.head &&
+                        merged.changes.every(
+                            (path) =>
+                                treeRecord(dir, merged.tree, path) === treeRecord(dir, base, path),
+                        );
+                    if (!unchanged || pullSync.validate(dir, []) !== true) {
+                        throw new Refusal(
+                            "deferred",
+                            "The run reached its pull request validation time budget.",
+                        );
+                    }
+                    console.log(
+                        `Keep the already published version of ${url}; its load recheck was deferred.`,
                     );
-                }
-                if (!verdict)
+                    skipped.push({ number: pull.number, reason: "retained" });
+                } else if (!verdict) {
                     throw new Refusal(
                         "validation",
                         "The fork's entry validator refused the change.",
                     );
+                }
             }
             tree = merged.tree;
             for (const [path, update] of delta.edits) {
@@ -592,9 +657,9 @@ export function prepareSync(
     mkdirSync(join(dir, ".github"), { recursive: true });
     writeFileSync(join(dir, CHECKPOINT), `${upstream}\n`);
     git(dir, "add", "--", "index.json", CHECKPOINT);
-    if (overlayPaths.size) {
+    if (overlayPaths.size || keepDeleted.length) {
         const paths = [...overlayPaths.values()].map(({ record }) => record);
-        const overlay = `${JSON.stringify({ format: 1, pulls: accepted, paths })}\n`;
+        const overlay = `${JSON.stringify({ format: 1, pulls: accepted, paths, ...(keepDeleted.length ? { deleted: keepDeleted } : {}) })}\n`;
         if (Buffer.byteLength(overlay) > OVERLAY_MAX_BYTES)
             throw new Error("The rollback record exceeds its size limit.");
         writeFileSync(join(dir, OVERLAY), overlay);
@@ -682,7 +747,9 @@ function validateInContainer(dir: string, pocket: string, only?: string[]): bool
             "/pocket",
             "--entries",
             "/entries",
-            ...(only?.flatMap((entry) => ["--only", entry]) ?? []),
+            ...(only?.length === 0
+                ? ["--metadata-only"]
+                : (only?.flatMap((entry) => ["--only", entry]) ?? [])),
         ],
         { encoding: "utf8", timeout: only ? PULL_TIMEOUT_MS : 360_000, maxBuffer: 2 * 1024 * 1024 },
     );
@@ -782,7 +849,8 @@ async function run() {
                         only,
                         () => {
                             // Reserve container time only for a fresh check, not Git work or a stored verdict.
-                            if (only && remaining < PULL_TIMEOUT_MS + 15_000) return "deferred";
+                            if (only?.length && remaining < PULL_TIMEOUT_MS + 15_000)
+                                return "deferred";
                             const started = performance.now();
                             try {
                                 return validateInContainer(candidate, pocketDir, only);
@@ -793,7 +861,9 @@ async function run() {
                     ),
             },
         );
-        memo.save(result.skipped!.some(({ reason }) => reason === "deferred"));
+        memo.save(
+            result.skipped!.some(({ reason }) => reason === "deferred" || reason === "retained"),
+        );
         output({
             tree: result.tree ?? "",
             accepted: JSON.stringify(result.accepted),

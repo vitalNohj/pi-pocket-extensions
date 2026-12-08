@@ -11,6 +11,8 @@ export const SKIP_REASONS = {
     scope: "Changes files outside the allowed catalog and Markdown scope, or uses an unsupported path or file type.",
     overlaySize: "The rollback record would be too large. Split or reduce the change.",
     deferred: "Not checked before the run reached its validation time budget.",
+    retained: "The load recheck was deferred; the fork kept the already validated version.",
+    revocation: "Removes a published revocation. Only upstream main can remove it.",
     publicationDeferred:
         "Passed validation, but the run kept the previous catalog because validation was incomplete.",
     removal: "Removes a catalog entry. Pending changes can only add or update entries.",

@@ -596,7 +596,7 @@ function syncPulls(g: Gallery, open: Pull[], deadline?: number) {
     const plan = prepareSync(planner, g.remotes, head(planner), undefined, {
         open,
         validate: (dir, only) => {
-            if (only && deadline !== undefined && Date.now() >= deadline) return "deferred";
+            if (only?.length && deadline !== undefined && Date.now() >= deadline) return "deferred";
             const result = run(
                 dir,
                 process.execPath,
@@ -607,7 +607,9 @@ function syncPulls(g: Gallery, open: Pull[], deadline?: number) {
                 "entries",
                 "--local",
                 g.local,
-                ...(only?.flatMap((name) => ["--only", name]) ?? []),
+                ...(only?.length === 0
+                    ? ["--metadata-only"]
+                    : (only?.flatMap((name) => ["--only", name]) ?? [])),
             );
             if (result.status !== 0) console.log(result.stderr + result.stdout);
             return result.status === 0;
@@ -878,16 +880,20 @@ test("reaching the validation deadline records a deferred submission", (t) => {
     assert.equal(plan.tree, undefined);
 });
 
-test("deferring an unchanged mirrored head keeps the published catalog", (t) => {
+test("deferring a recheck retains the published version and still removes a closed neighbor", (t) => {
     const g = gallery(t);
     const pull = g.pull(18, (dir) => g.entry(dir, "mirrored-clock"));
-    assert.ok(syncPulls(g, [pull]).tree);
-    const before = head(g.remotes.fork);
+    const neighbor = g.pull(22, (dir) => g.entry(dir, "closed-clock"));
+    assert.ok(syncPulls(g, [pull, neighbor]).tree);
     const plan = syncPulls(g, [pull], Date.now());
-    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "deferred" }]);
-    assert.equal(plan.tree, undefined);
-    assert.equal(head(g.remotes.fork), before);
-    assert.ok(forkIndex(g).some((entry) => entry.name === "mirrored-clock"));
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "retained" }]);
+    assert.deepEqual(plan.accepted, [pull]);
+    assert.ok(plan.tree);
+    assert.deepEqual(
+        forkIndex(g).map((entry) => entry.name),
+        ["acme-clock", "mirrored-clock"],
+    );
+    assert.equal(syncPulls(g, [pull], Date.now()).tree, undefined);
 });
 
 test(
@@ -940,4 +946,37 @@ test("the rollback size check allows an earlier path to replace a larger later r
         git(g.remotes.fork, "rev-parse", `${main}:${z}`),
         git(g.remotes.upstream, "rev-parse", `${main}:${z}`),
     );
+});
+
+test("deleting a mirrored entry on the fork keeps it absent on later runs", (t) => {
+    const g = gallery(t);
+    const open = g.pull(23, (dir) => g.entry(dir, "removed-clock"));
+    assert.ok(syncPulls(g, [open]).tree);
+    g.change("fork", (dir) => rmSync(join(dir, "entries/removed-clock.json")));
+    for (let run = 0; run < 2; run++) {
+        const plan = syncPulls(g, [open]);
+        assert.deepEqual(plan.skipped, [{ number: open.number, reason: "fork" }]);
+        assert.deepEqual(
+            forkIndex(g).map((entry) => entry.name),
+            ["acme-clock"],
+        );
+    }
+});
+
+test("pending entry changes cannot remove a published revocation", (t) => {
+    const g = gallery(t);
+    const revoked = { commit: template.source.commit, reason: "Do not install" };
+    g.change("upstream", (dir) =>
+        g.entry(dir, "acme-clock", (entry) => {
+            entry.revoked = [revoked];
+        }),
+    );
+    const pull = g.pull(24, (dir) =>
+        g.entry(dir, "acme-clock", (entry) => {
+            entry.revoked = [];
+        }),
+    );
+    const plan = syncPulls(g, [pull]);
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "revocation" }]);
+    assert.deepEqual(forkIndex(g)[0]!.revoked, [revoked]);
 });

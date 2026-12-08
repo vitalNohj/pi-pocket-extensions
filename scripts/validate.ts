@@ -6,12 +6,13 @@
  * `declares`; a theme gets Pi Pocket's theme check (readTheme: theme.json, colors.toml, and the CSS), and runs no code.
  *
  * Usage: node scripts/validate.ts --pocket <Pi Pocket folder> [--entries <folder>] [--local <folder>]
- *        [--only <name>]… [--changed <git ref>]
+ *        [--only <name>]… [--changed <git ref>] [--metadata-only]
  *
  *   --local <folder>   Read the files from this folder (laid out as the drop-in folder, or as the themes folder
  *                      for a theme) and download nothing.
  *   --only <name>      Download and load only this entry. Repeat it for more.
  *   --changed <ref>    Download and load only the entries changed since <ref> (git diff). For pull requests.
+ *   --metadata-only    Check all entry metadata and the index, but do not download or load files.
  *
  * The load test runs the entry's code. Run it only where that is safe: in CI with read-only rights, or on your
  * computer after you read the code.
@@ -33,6 +34,7 @@ const { values: options } = parseArgs({
         local: { type: "string" },
         only: { type: "string", multiple: true },
         changed: { type: "string" },
+        "metadata-only": { type: "boolean" },
     },
 });
 
@@ -96,7 +98,9 @@ async function changedFiles(ref: string): Promise<string[]> {
 
 let selected: string[];
 
-if (options.only !== undefined) {
+if (options["metadata-only"]) {
+    selected = [];
+} else if (options.only !== undefined) {
     selected = options.only.map((name) => `${name}.json`);
 
     for (const file of selected) {
