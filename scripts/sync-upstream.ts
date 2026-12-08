@@ -205,12 +205,13 @@ function checkPaths(paths: string[], description: string) {
     }
 }
 
-export function checkPullPaths(dir: string, paths: string[]) {
+export function checkPullPaths(paths: string[]) {
     checkPaths(paths, "Pull request");
-    // The Linux runner allows 255 bytes per component and 4096 per path including the NUL.
+    // Git checks out relative to the worktree root. Linux allows 255 bytes per component
+    // and 4096 bytes per path including the NUL.
     for (const path of paths) {
         if (
-            Buffer.byteLength(resolve(dir, path)) > 4095 ||
+            Buffer.byteLength(path) > 4095 ||
             path.split("/").some((component) => Buffer.byteLength(component) > 255)
         ) {
             throw new Refusal("scope", "A checkout path is too long for the Linux runner.");
@@ -817,7 +818,7 @@ function inspectPull(
     const paths = changedPaths(dir, ancestor, head);
     if (paths.length > 256)
         throw new Refusal("scope", "The pull request changes more than 256 paths.");
-    checkPullPaths(dir, paths);
+    checkPullPaths(paths);
     if (!paths.some((path) => ENTRY_PATH.test(path))) {
         if (paths.some(documentationPath)) {
             throw new Refusal(

@@ -866,13 +866,16 @@ test("a Markdown-only submission is reported without changing the fork", (t) => 
 
 test("pending Markdown paths must fit the Linux checkout in bytes", () => {
     const doc = (count: number) => `docs/${"é".repeat(count)}.md`;
-    assert.doesNotThrow(() => checkPullPaths(repo, [doc(126)]));
-    assert.throws(() => checkPullPaths(repo, [doc(127)]), {
+    assert.doesNotThrow(() => checkPullPaths([doc(126)]));
+    assert.throws(() => checkPullPaths([doc(127)]), {
         reason: "scope",
         message: /checkout path is too long/,
     });
+    const longest = `docs/${`${"d".repeat(240)}/`.repeat(16)}${"e".repeat(231)}.md`;
+    assert.equal(Buffer.byteLength(longest), 4095);
+    assert.doesNotThrow(() => checkPullPaths([longest]));
     const long = `docs/${Array(18).fill("d".repeat(240)).join("/")}/guide.md`;
-    assert.throws(() => checkPullPaths(repo, [long]), {
+    assert.throws(() => checkPullPaths([long]), {
         reason: "scope",
         message: /checkout path is too long/,
     });
