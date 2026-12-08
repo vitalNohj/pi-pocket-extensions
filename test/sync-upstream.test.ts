@@ -1005,6 +1005,34 @@ test("a deferred recheck cannot keep a separate rejected head published", (t) =>
     assert.ok(!forkIndex(g).some(({ name }) => name === "rejected-clock"));
 });
 
+test("an unavailable head is not a rejection when another mirrored recheck is deferred", (t) => {
+    const g = gallery(t);
+    const unavailable = g.pull(46, (dir) => g.entry(dir, "unavailable-clock"));
+    const unresolved = g.pull(47, (dir) => g.entry(dir, "unresolved-clock"));
+    const open = [unavailable, unresolved];
+    const first = g.checkout();
+    const published = prepareSync(first, g.remotes, head(first), undefined, {
+        open,
+        validator: fixtureValidator,
+        validate: () => true,
+    });
+    assert.ok(published.tree);
+    publishSync(first, g.remotes.fork, { ...published, tree: published.tree });
+
+    git(g.remotes.upstream, "update-ref", "-d", `refs/pull/${unavailable.number}/head`);
+    const next = g.checkout();
+    const plan = prepareSync(next, g.remotes, head(next), undefined, {
+        open,
+        validator: fixtureValidator,
+        validate: (_dir, only) => (only === undefined ? true : "deferred"),
+    });
+    assert.deepEqual(plan.skipped, [
+        { number: unavailable.number, reason: "fetch" },
+        { number: unresolved.number, reason: "deferred" },
+    ]);
+    assert.equal(plan.tree, undefined);
+});
+
 test("a planned head cannot reserve a path if the writer did not publish it", (t) => {
     const g = gallery(t);
     const edit = (number: number, name: string) =>

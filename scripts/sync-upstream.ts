@@ -914,6 +914,7 @@ export function prepareSync(
             previouslyMirrored.has(number) &&
             reason !== "deferred" &&
             reason !== "retained" &&
+            reason !== "fetch" &&
             reason !== "fetchDeferred" &&
             reason !== "priorityDeferred",
     );
