@@ -798,7 +798,15 @@ function inspectPull(
     if (paths.length > 256)
         throw new Refusal("scope", "The pull request changes more than 256 paths.");
     checkPaths(paths, "Pull request");
-    if (!paths.some((path) => ENTRY_PATH.test(path))) return;
+    if (!paths.some((path) => ENTRY_PATH.test(path))) {
+        if (paths.some(documentationPath)) {
+            throw new Refusal(
+                "entryRequired",
+                "Pending Markdown changes must accompany a catalog entry change.",
+            );
+        }
+        return;
+    }
     const blobs: string[] = [];
     for (const path of paths) {
         const blob = fileId(dir, head, path);

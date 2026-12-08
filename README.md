@@ -36,7 +36,8 @@ A theme runs no code, and Pi Pocket's theme check stops it from loading files fr
 `TannerMidd/pi-pocket-extensions/main` into
 `vitalNohj/pi-pocket-extensions/main`. It keeps the fork's entries and history, and includes
 upstream removals and revocations. It also tries open pull requests against upstream `main`
-from oldest to newest. A pull request can add or update entries and carry conflict-free Markdown.
+from oldest to newest. A pull request must add or update an entry to carry conflict-free Markdown.
+The sync reports a Markdown-only pull request without applying it.
 The fork keeps its own entry if the names clash. The sync limits each Git fetch and the total
 fetch time for open submissions. If it reaches the limit, the next run starts with the first
 submission it could not fetch. It still merges fetched submissions from oldest to newest.

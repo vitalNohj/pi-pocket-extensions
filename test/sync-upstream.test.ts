@@ -785,6 +785,23 @@ test("a pull request that touches scripts is refused even when it reverts the ch
     assert.equal(forkIndex(g).length, 1);
 });
 
+test("a Markdown-only submission is reported without changing the fork", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(55, (dir) => {
+        writeFileSync(join(dir, "README.md"), "A pending documentation edit\n");
+    });
+    const dir = g.checkout();
+    const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+        open: [pull],
+        validator: fixtureValidator,
+        validate: () => true,
+    });
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "entryRequired" }]);
+    assert.deepEqual(plan.accepted, []);
+    assert.equal(plan.tree, undefined);
+    assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "Gallery overview\n");
+});
+
 test("scope checks refuse a submission without downloading its file contents", (t) => {
     const g = gallery(t);
     const path = "docs/reference.txt";

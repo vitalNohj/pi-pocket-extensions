@@ -24,6 +24,7 @@ export const SKIP_REASONS = {
     publicationDeferred:
         "Passed validation, but the run kept the previous catalog because not all checks could finish.",
     removal: "Removes a catalog entry. Pending changes can only add or update entries.",
+    entryRequired: "Changes Markdown without adding or updating a catalog entry.",
     fork: "The fork owns an affected entry or document and keeps its own changes.",
     conflict: "Does not merge cleanly with the fork or another pending change.",
     validation: "Did not pass the fork's entry validator.",

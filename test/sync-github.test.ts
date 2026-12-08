@@ -106,11 +106,16 @@ test("one issue in the fork lists current skips, closes, and reopens without dup
     const skips: Skip[] = [
         { number: 202, reason: "conflict" },
         { number: 203, reason: "validation" },
+        { number: 204, reason: "entryRequired" },
     ];
     await reportSkips(skips, "test-token");
     const current = () => issue!;
     assert.match(current().body, /\/pull\/202 — Does not merge cleanly/);
     assert.match(current().body, /\/pull\/203 — Did not pass the fork's entry validator/);
+    assert.match(
+        current().body,
+        /\/pull\/204 — Changes Markdown without adding or updating a catalog entry/,
+    );
     await reportSkips(skips, "test-token");
     await reportSkips([skips[1]!], "test-token");
     assert.doesNotMatch(current().body, /\/pull\/202/);
