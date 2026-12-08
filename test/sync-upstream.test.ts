@@ -1112,7 +1112,7 @@ test("a private fetch can read environment-configured Git alternates", (t) => {
     });
 });
 
-test("a private fetch keeps proxy settings and TLS peer checks in order", (t) => {
+test("a private fetch keeps the TLS peer policy and its relative paths", (t) => {
     const g = gallery(t);
     const pull = g.pull(54, (dir) => g.entry(dir, "proxy-clock"));
     const dir = g.checkout();
@@ -1120,13 +1120,14 @@ test("a private fetch keeps proxy settings and TLS peer checks in order", (t) =>
     const bin = mkdtempSync(join(tmpdir(), "gallery-fetch-config-"));
     t.after(() => rmSync(bin, { recursive: true, force: true }));
     const probe = join(bin, "observed-env");
+    const trace = join(bin, "git-setup");
     writeFileSync(join(dir, ".git", "config"), "\n[http]\n    sslVerify\n", { flag: "a" });
     const config = [
         ["http.proxy", "https://first.example.invalid"],
         ["core.abbrev", "12"],
         ["http.pinnedpubkey", "sha256//global-fixture"],
         ["http.https://example.invalid/CasePath/.sslcainfo", "/fixture/ca.pem"],
-        ["http.https://example.invalid/CasePath/.pinnedpubkey", "sha256//url-fixture"],
+        ["http.https://example.invalid/CasePath/.pinnedpubkey", "./README.md"],
         ["http.proxy", "https://second.example.invalid"],
         ["http.extraheader", "X-Test: do not copy"],
     ];
@@ -1137,7 +1138,7 @@ test("a private fetch keeps proxy settings and TLS peer checks in order", (t) =>
     const variables = names.map((name) => `"$${name}"`).join(" ");
     writeFileSync(
         join(bin, "timeout"),
-        `#!/bin/sh\nprintf '%s\\n' ${variables} > ${JSON.stringify(probe)}\nexec ${JSON.stringify(timeout)} "$@"\n`,
+        `#!/bin/sh\nprintf '%s\\n' ${variables} > ${JSON.stringify(probe)}\nexport GIT_TRACE_SETUP=${JSON.stringify(trace)}\nexec ${JSON.stringify(timeout)} "$@"\n`,
         { mode: 0o700 },
     );
     const values = [String(config.length), ...config.flat()];
@@ -1156,6 +1157,12 @@ test("a private fetch keeps proxy settings and TLS peer checks in order", (t) =>
                 validate: () => true,
             });
             assert.deepEqual(plan.accepted, [pull]);
+            assert.ok(
+                readFileSync(trace, "utf8")
+                    .split("\n")
+                    .some((line) => line.endsWith(`setup: cwd: ${dir}`)),
+                "Git must resolve relative pin and CA paths from the same directory as the main fetch",
+            );
             assert.deepEqual(readFileSync(probe, "utf8").split("\n"), [
                 "6",
                 "http.sslverify",

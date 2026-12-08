@@ -85,7 +85,7 @@ export type Candidate = Heads & { tree: string };
 type Expected = { upstream: string; tree?: string };
 type Validation = (dir: string, only?: string[]) => ValidationResult;
 type FetchObjects = (wants: string[], blobs?: boolean) => string | undefined;
-type PrivateFetch = { env: NodeJS.ProcessEnv; objects: string; alternates: string };
+type PrivateFetch = { dir: string; env: NodeJS.ProcessEnv; objects: string; alternates: string };
 type PullSync = {
     open: Pull[];
     validator: string;
@@ -619,11 +619,11 @@ function privateFetchContext(dir: string): PrivateFetch {
             if (line.startsWith(prefix)) lookup.push(line.slice(prefix.length));
         }
     }
-    return { env, objects, alternates: `${lookup.join("\n")}\n` };
+    return { dir, env, objects, alternates: `${lookup.join("\n")}\n` };
 }
 
 function fetchPullPack(
-    { env, objects, alternates }: PrivateFetch,
+    { dir, env, objects, alternates }: PrivateFetch,
     remote: string,
     upstream: string,
     wants: string[],
@@ -634,7 +634,11 @@ function fetchPullPack(
     // alternates, and keep partial packs and FETCH_HEAD out of the shared store.
     const scratch = mkdtempSync(join(objects, "gallery-fetch-"));
     const packDir = join(scratch, "objects/pack");
-    const scratchGit = (...args: string[]) => gitOutput(gitResult(scratch, args, env), args[0]!);
+    // Select the private repository explicitly. Keep the candidate's working directory so
+    // relative proxy CA and TLS pin filenames resolve as they do for the main fetch.
+    const gitDir = `--git-dir=${scratch}`;
+    const scratchGit = (...args: string[]) =>
+        gitOutput(gitResult(dir, [gitDir, ...args], env), args[0]!);
     try {
         scratchGit("init", "--bare", "--object-format=sha1", "--template=", "--quiet");
         writeFileSync(join(scratch, "objects/info/alternates"), alternates);
@@ -651,6 +655,7 @@ function fetchPullPack(
                 "--",
                 "git",
                 ...GIT_OPTIONS,
+                gitDir,
                 "-c",
                 "fetch.unpackLimit=1",
                 "-c",
@@ -671,7 +676,7 @@ function fetchPullPack(
                 ...wants,
             ],
             {
-                cwd: scratch,
+                cwd: dir,
                 env: { ...env, ...GIT_ENV },
                 encoding: "utf8",
                 maxBuffer: GIT_MAX_BUFFER,
