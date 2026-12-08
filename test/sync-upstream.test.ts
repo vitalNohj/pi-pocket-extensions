@@ -16,7 +16,7 @@ import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Pull } from "../scripts/sync-github.ts";
-import { prepareSync, publishSync } from "../scripts/sync-upstream.ts";
+import { OVERLAY_MAX_BYTES, prepareSync, publishSync } from "../scripts/sync-upstream.ts";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const pocket = resolve(repo, process.env.POCKET_DIR ?? "pi-pocket");
@@ -589,11 +589,12 @@ test("the push checks the advertised head even if a concurrent change would stil
     );
 });
 
-function syncPulls(g: Gallery, open: Pull[]) {
+function syncPulls(g: Gallery, open: Pull[], deadline?: number) {
     const upstream = head(g.remotes.upstream);
     const planner = g.checkout();
     const plan = prepareSync(planner, g.remotes, head(planner), undefined, {
         open,
+        deadline,
         validate: (dir, only) => {
             const result = run(
                 dir,
@@ -809,4 +810,69 @@ test("a moved pull request head after planning refuses the stale snapshot", (t) 
             replay: true,
         }),
     );
+});
+
+test("a Markdown directory-to-file replacement is skipped without blocking a clean neighbor", (t) => {
+    const g = gallery(t);
+    g.change("upstream", (dir) => {
+        mkdirSync(join(dir, "docs/guide.md"));
+        writeFileSync(join(dir, "docs/guide.md/intro.md"), "Introduction\n");
+    });
+    const replace = g.pull(13, (dir) => {
+        rmSync(join(dir, "docs/guide.md"), { recursive: true });
+        writeFileSync(join(dir, "docs/guide.md"), "Replacement\n");
+        g.entry(dir, "replacement-clock");
+    });
+    const neighbor = g.pull(14, (dir) => g.entry(dir, "neighbor-clock"));
+    const plan = syncPulls(g, [replace, neighbor]);
+    assert.deepEqual(plan.skipped, [{ number: replace.number, reason: "scope" }]);
+    assert.deepEqual(plan.accepted, [neighbor]);
+    assert.equal(forkFile(g, "docs/guide.md/intro.md"), "Introduction");
+});
+
+test(
+    "a submission with a non-UTF-8 Git path is not published",
+    { skip: process.platform === "win32" },
+    (t) => {
+        const g = gallery(t);
+        const pull = g.pull(15, (dir) => {
+            const path = Buffer.concat([
+                Buffer.from(join(dir, "docs/guide-")),
+                Buffer.from([0xff]),
+                Buffer.from(".md"),
+            ]);
+            writeFileSync(path, "Guide\n");
+            g.entry(dir, "unpublished-clock");
+        });
+        const plan = syncPulls(g, [pull]);
+        assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "scope" }]);
+        assert.equal(plan.tree, undefined);
+    },
+);
+
+test("a submission with an oversized encoded rollback preimage is skipped", (t) => {
+    const g = gallery(t);
+    const doc = "docs/long.md";
+    g.change("upstream", (dir) => {
+        writeFileSync(join(dir, doc), Buffer.alloc((OVERLAY_MAX_BYTES * 3) / 4, 65));
+    });
+    const pull = g.pull(16, (dir) => {
+        writeFileSync(join(dir, doc), "Shorter guide\n");
+        g.entry(dir, "unpublished-clock");
+    });
+    const plan = syncPulls(g, [pull]);
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "overlaySize" }]);
+    assert.deepEqual(plan.accepted, []);
+    assert.equal(
+        git(g.remotes.fork, "cat-file", "-s", `${main}:${doc}`),
+        String((OVERLAY_MAX_BYTES * 3) / 4),
+    );
+});
+
+test("reaching the validation deadline records a deferred submission", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(17, (dir) => g.entry(dir, "deferred-clock"));
+    const plan = syncPulls(g, [pull], Date.now());
+    assert.deepEqual(plan.skipped, [{ number: pull.number, reason: "deferred" }]);
+    assert.equal(plan.tree, undefined);
 });

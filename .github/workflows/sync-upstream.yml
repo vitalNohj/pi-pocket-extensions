@@ -20,7 +20,7 @@ jobs:
             github.repository == 'vitalNohj/pi-pocket-extensions' && github.ref == 'refs/heads/main' &&
             (github.event_name == 'workflow_dispatch' || vars.GALLERY_SYNC_ENABLED == 'true')
         runs-on: ubuntu-latest
-        timeout-minutes: 25
+        timeout-minutes: 30
         outputs:
             upstream: ${{ steps.plan.outputs.upstream }}
             pulls: ${{ steps.plan.outputs.pulls }}
@@ -60,6 +60,7 @@ jobs:
 
             - name: Install Pi Pocket and fetch the validation image
               if: steps.plan.outputs.work == 'true'
+              timeout-minutes: 5
               working-directory: pi-pocket
               env:
                   VALIDATOR_IMAGE: ${{ steps.plan.outputs.image }}
@@ -118,8 +119,11 @@ jobs:
 
     report:
         name: Report skipped pull requests
-        needs: validate
-        if: github.repository == 'vitalNohj/pi-pocket-extensions' && github.ref == 'refs/heads/main'
+        needs: [validate, publish]
+        if: >-
+            !cancelled() && github.repository == 'vitalNohj/pi-pocket-extensions' && github.ref == 'refs/heads/main' &&
+            needs.validate.result == 'success' &&
+            (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && needs.validate.outputs.tree == ''))
         runs-on: ubuntu-latest
         timeout-minutes: 5
         permissions:

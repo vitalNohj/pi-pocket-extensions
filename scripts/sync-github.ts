@@ -6,7 +6,9 @@ const ISSUE_MARKER = "<!-- gallery-sync-skips -->";
 
 export type Pull = { number: number; head: string };
 export const SKIP_REASONS = {
-    scope: "Changes files outside the allowed catalog and Markdown paths or uses an unsafe file mode.",
+    scope: "Changes files outside the allowed catalog and Markdown scope, or uses an unsupported path or file type.",
+    overlaySize: "The rollback record would be too large. Split or reduce the change.",
+    deferred: "Not checked before the run reached its validation time budget.",
     removal: "Removes a catalog entry. Pending changes can only add or update entries.",
     fork: "An entry name is owned by the fork. The fork keeps its entry.",
     conflict: "Does not merge cleanly with the fork or another pending change.",

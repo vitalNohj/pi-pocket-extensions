@@ -23,6 +23,7 @@ import { parseArgs, promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildIndex, indexText, readEntries } from "./entries.ts";
 import { loadSchemas } from "./schema.ts";
+import { loadExtension, type Declares, type ModuleInfo } from "./validate-load.ts";
 
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 const { values: options } = parseArgs({
@@ -44,20 +45,6 @@ const pocket = resolve(options.pocket);
 const entriesDir = resolve(options.entries);
 
 // Types for what this script uses from Pi Pocket: it is imported at run time, from the folder given.
-type Access = "owner" | "steer" | "view";
-interface Declares {
-    extensions: string[];
-    tools: string[];
-    readOnlyTools: string[];
-    hooks: string[];
-    sections: string[];
-    wraps: string[];
-    routes: string[];
-    client: Access | null;
-    access: Access;
-    /** Its slash commands, each with its scope: `conversation clock-zone`. Optional: older entries do not have it. */
-    commands?: string[];
-}
 interface Entry {
     kind?: undefined;
     name: string;
@@ -73,15 +60,6 @@ interface ThemeEntry {
     source: { repo: string; commit: string; path: string };
     files: { name: string; sha256: string; size: number }[];
     revoked: { commit: string; reason: string }[];
-}
-interface ModuleInfo {
-    file: string;
-    error?: string;
-    extensions: ({ name: string } & Pick<
-        Declares,
-        "tools" | "readOnlyTools" | "hooks" | "sections" | "wraps"
-    >)[];
-    web?: { routes: string[]; client?: Access; access?: Access; commands?: string[] };
 }
 
 const LISTS = [
@@ -362,44 +340,10 @@ function differences(declared: Declares, has: Declares): string[] {
     return lines;
 }
 
-/** Load the module in a new test Pi Pocket, turn it on, and compare what it installs with `declares`. */
+/** Compare what the load worker found with the entry's declarations in the validator process. */
 async function loadTest(entry: Entry, got: Map<string, Uint8Array>): Promise<string[]> {
-    const dataDir = join(helpers.root, `data-${entry.name}`);
-
-    for (const [name, bytes] of got) {
-        const path = join(dataDir, "extensions", name);
-
-        await mkdir(dirname(path), { recursive: true });
-        await writeFile(path, bytes);
-    }
-
-    const app = await helpers.openApp(helpers.scriptedModel(), dataDir);
-
-    try {
-        const owner = helpers.owner(app);
-        const file = `${entry.name}.ts`;
-
-        try {
-            await app.setExtensionEnabled(owner, file, true);
-        } catch (error) {
-            return [`The module did not load: ${(error as Error).message}`];
-        }
-
-        const modules = (await app.extensions(owner)).modules as ModuleInfo[];
-        const module = modules.find((each) => each.file === file);
-
-        if (module === undefined) {
-            return [`Pi Pocket did not find the module ${file}.`];
-        }
-
-        if (module.error !== undefined) {
-            return [`The module did not load: ${module.error}`];
-        }
-
-        return differences(entry.declares, actual(module));
-    } finally {
-        await app.close();
-    }
+    const result = await loadExtension(pocket, entry.name, got);
+    return "error" in result ? [result.error] : differences(entry.declares, actual(result.module));
 }
 
 /**

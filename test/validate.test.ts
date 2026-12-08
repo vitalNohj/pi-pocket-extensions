@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { loadExtension } from "../scripts/validate-load.ts";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const fixtures = join(repo, "test", "fixtures");
@@ -36,6 +37,15 @@ async function validate(entries: string, local = join(fixtures, "acme-clock")) {
         return { code: failure.code, stdout: failure.stdout + failure.stderr };
     }
 }
+
+test("a load worker that exits with status zero without a result fails the check", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "gallery-early-exit-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await mkdir(join(dir, "test"));
+    await writeFile(join(dir, "test", "helpers.ts"), "process.exit(0);\n");
+    const result = await loadExtension(dir, "fixture-clock", new Map());
+    assert.deepEqual(result, { error: "The load worker exited before it completed (code 0)." });
+});
 
 test("a correct entry passes", async () => {
     const result = await validate(join(fixtures, "entries"));

@@ -1,4 +1,5 @@
 /** Merge upstream main, then rebuild the catalog overlay from its current open pull requests. */
+import { isUtf8 } from "node:buffer";
 import { execFileSync, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -35,7 +36,18 @@ const REMOTES = {
 const MAIN = "refs/heads/main";
 const CHECKPOINT = ".github/gallery-upstream";
 const OVERLAY = ".github/gallery-pulls.json";
+export const OVERLAY_MAX_BYTES = 4 * 1024 * 1024;
+const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const GIT_OPTIONS = [
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "-c",
+    "http.followRedirects=false",
+];
+const REGULAR_BLOB = /^100644 blob ([0-9a-f]{40})\t/;
 const ENTRY_PATH = /^entries\/[a-z0-9][a-z0-9_-]{1,63}\.json$/;
+const VALIDATION_BUDGET_MS = 12 * 60_000;
+const PULL_TIMEOUT_MS = 120_000;
 const BOT = [
     "-c",
     "user.name=github-actions[bot]",
@@ -51,7 +63,7 @@ type Heads = { base: string; upstream: string };
 export type Candidate = Heads & { tree: string };
 type Expected = { upstream: string; tree?: string };
 type Validation = (dir: string, only?: string[]) => boolean;
-type PullSync = { open: Pull[] } & ({ validate: Validation } | { replay: true });
+type PullSync = { open: Pull[] } & ({ validate: Validation; deadline?: number } | { replay: true });
 // Store the exact preimage, not just its object ID: a merged Markdown blob may not be in history.
 type OverlayPath = { path: string; before: string | null; after: string | null };
 
@@ -64,23 +76,13 @@ class Refusal extends Error {
 }
 
 function gitResult(dir: string, args: string[], env?: NodeJS.ProcessEnv, input?: string | Buffer) {
-    const result = spawnSync(
-        "git",
-        [
-            "--no-replace-objects",
-            "--literal-pathspecs",
-            "-c",
-            "http.followRedirects=false",
-            ...args,
-        ],
-        {
-            cwd: dir,
-            env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
-            input,
-            encoding: "utf8",
-            maxBuffer: 16 * 1024 * 1024,
-        },
-    );
+    const result = spawnSync("git", [...GIT_OPTIONS, ...args], {
+        cwd: dir,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
+        input,
+        encoding: "utf8",
+        maxBuffer: GIT_MAX_BUFFER,
+    });
     if (result.error) throw result.error;
     return result;
 }
@@ -96,6 +98,17 @@ function gitOutput(result: SpawnSyncReturns<string>, operation: string): string 
 
 function git(dir: string, ...args: string[]): string {
     return gitOutput(gitResult(dir, args), args[0]!);
+}
+
+function gitBytes(dir: string, ...args: string[]): Buffer {
+    return execFileSync("git", [...GIT_OPTIONS, ...args], { cwd: dir, maxBuffer: GIT_MAX_BUFFER });
+}
+
+function gitRecords(dir: string, ...args: string[]): string[] {
+    const bytes = gitBytes(dir, ...args);
+    // Never record a lossy path. Git's NUL-delimited output contains the raw bytes.
+    if (!isUtf8(bytes)) throw new Refusal("scope", "A Git path is not valid UTF-8.");
+    return bytes.toString("utf8").split("\0").filter(Boolean);
 }
 
 function fetchHead(dir: string, remote: string): string {
@@ -134,15 +147,13 @@ function checkPaths(paths: string[], description: string) {
     }
 }
 
-function changedPaths(dir: string, from: string, to: string): string[] {
-    return git(dir, "diff", "--name-only", "-z", "--no-renames", from, to)
-        .split("\0")
-        .filter(Boolean);
+function changedPaths(dir: string, from: string, to: string, ...paths: string[]): string[] {
+    return gitRecords(dir, "diff", "--name-only", "-z", "--no-renames", from, to, "--", ...paths);
 }
 
 function checkHistory(dir: string, from: string, to: string, description: string) {
     // A reverted source edit still requires review. Inspect every new commit including merges.
-    const paths = git(
+    const paths = gitRecords(
         dir,
         "log",
         "--format=",
@@ -152,13 +163,17 @@ function checkHistory(dir: string, from: string, to: string, description: string
         "-m",
         `${from}..${to}`,
     );
-    checkPaths(paths.split("\0").filter(Boolean), description);
+    checkPaths(paths, description);
+}
+
+function treeRecord(dir: string, tree: string, path: string): string {
+    return git(dir, "ls-tree", "-z", tree, "--", path);
 }
 
 function fileId(dir: string, tree: string, path: string): string | null {
-    const record = git(dir, "ls-tree", "-z", tree, "--", path);
+    const record = treeRecord(dir, tree, path);
     if (!record) return null;
-    const oid = /^100644 blob ([0-9a-f]{40})\t/.exec(record)?.[1];
+    const oid = REGULAR_BLOB.exec(record)?.[1];
     if (!oid) {
         throw new Refusal(
             "scope",
@@ -176,7 +191,7 @@ function checkModes(dir: string, tree: string) {
     }
     fileId(dir, tree, CHECKPOINT);
     fileId(dir, tree, OVERLAY);
-    for (const item of git(
+    for (const item of gitRecords(
         dir,
         "ls-tree",
         "-rz",
@@ -187,8 +202,7 @@ function checkModes(dir: string, tree: string) {
         "README.md",
         "CONTRIBUTING.md",
         "docs",
-    ).split("\0")) {
-        if (!item) continue;
+    )) {
         const path = item.slice(item.indexOf("\t") + 1);
         if (path.startsWith("docs/") && !documentationPath(path)) continue;
         if (
@@ -230,17 +244,34 @@ function hashBlob(dir: string, bytes: Buffer): string {
     ).trim();
 }
 
-function readBlob(dir: string, oid: string): Buffer {
-    return execFileSync("git", ["--no-replace-objects", "cat-file", "blob", oid], {
-        cwd: dir,
-        maxBuffer: 16 * 1024 * 1024,
+function encodeOverlay(dir: string, baseline: string, tree: string, pulls: Pull[]): string {
+    const limit = () =>
+        new Refusal("overlaySize", "The rollback record would exceed its size limit.");
+    let preimageBytes = 0;
+    const paths: OverlayPath[] = changedPaths(dir, baseline, tree).map((path) => {
+        // A file/directory replacement cannot be undone safely with a file-level record.
+        const oid = fileId(dir, baseline, path);
+        const after = fileId(dir, tree, path);
+        if (oid) {
+            preimageBytes += Number(git(dir, "cat-file", "-s", oid).trim());
+            if (preimageBytes > OVERLAY_MAX_BYTES) throw limit();
+        }
+        return {
+            path,
+            before: oid && gitBytes(dir, "cat-file", "blob", oid).toString("base64"),
+            after,
+        };
     });
+    if (!paths.length) return "";
+    const text = `${JSON.stringify({ format: 1, pulls, paths }, null, 4)}\n`;
+    if (Buffer.byteLength(text) > OVERLAY_MAX_BYTES) throw limit();
+    return text;
 }
 
 function withoutOverlay(dir: string, base: string): string {
     const metadata = fileId(dir, base, OVERLAY);
     if (!metadata) return git(dir, "rev-parse", `${base}^{tree}`).trim();
-    const overlay = JSON.parse(readBlob(dir, metadata).toString("utf8"));
+    const overlay = JSON.parse(gitBytes(dir, "cat-file", "blob", metadata).toString("utf8"));
     if (overlay.format !== 1 || !Array.isArray(overlay.paths))
         throw new Error("Invalid gallery overlay.");
     const changes: [string, string | null][] = [[OVERLAY, null]];
@@ -249,6 +280,7 @@ function withoutOverlay(dir: string, base: string): string {
         if (
             typeof path !== "string" ||
             (!ENTRY_PATH.test(path) && !documentationPath(path)) ||
+            path.includes("\0") ||
             seen.has(path) ||
             (before !== null && typeof before !== "string")
         ) {
@@ -257,12 +289,19 @@ function withoutOverlay(dir: string, base: string): string {
         seen.add(path);
         const previous = after === null ? null : objectId(after, "overlay blob");
         // An edit made on the fork after publication takes ownership of this path.
-        if (fileId(dir, base, path) === previous) {
-            changes.push([
-                path,
-                before === null ? null : hashBlob(dir, Buffer.from(before, "base64")),
-            ]);
+        const record = treeRecord(dir, base, path);
+        if (previous === null ? !!record : REGULAR_BLOB.exec(record)?.[1] !== previous) continue;
+        if (before !== null) {
+            const folders = path.split("/").slice(0, -1);
+            if (
+                folders.some((_, i) => {
+                    const parent = treeRecord(dir, base, folders.slice(0, i + 1).join("/"));
+                    return parent && !parent.startsWith("040000 tree ");
+                })
+            )
+                continue; // The fork put a file where a restored parent directory would be.
         }
+        changes.push([path, before === null ? null : hashBlob(dir, Buffer.from(before, "base64"))]);
     }
     return editTree(dir, base, changes);
 }
@@ -435,17 +474,31 @@ export function prepareSync(
     }
     fetchPullHeads(dir, remotes.upstream, open);
     const forkEntries = new Set(
-        changedPaths(dir, newMain ? checkpoint : upstream, clean).filter((path) =>
+        changedPaths(dir, newMain ? checkpoint : upstream, clean, "entries").filter((path) =>
             ENTRY_PATH.test(path),
         ),
     );
+    const deadline = pullSync && "validate" in pullSync ? pullSync.deadline : undefined;
+    const checkTime = () => {
+        // Reserve time for a full attempt, container cleanup, and writing the result.
+        if (deadline !== undefined && Date.now() + PULL_TIMEOUT_MS + 30_000 > deadline) {
+            throw new Refusal(
+                "deferred",
+                "The run reached its pull request validation time budget.",
+            );
+        }
+    };
     let tree = baseline;
+    let overlay = "";
     for (const pull of open) {
         const url = pullUrl(pull.number);
         try {
+            checkTime();
             const merged = mergePull(dir, tree, upstream, pull.head, forkEntries);
             if (!merged) continue;
+            const nextOverlay = encodeOverlay(dir, baseline, merged.tree, [...accepted, pull]);
             if (pullSync && "validate" in pullSync) {
+                checkTime();
                 git(dir, "read-tree", "--reset", "-u", merged.tree);
                 if (!pullSync.validate(dir, merged.only)) {
                     throw new Refusal(
@@ -455,6 +508,7 @@ export function prepareSync(
                 }
             }
             tree = merged.tree;
+            overlay = nextOverlay;
             accepted.push(pull);
             console.log(`Accepted ${url} at ${pull.head}.`);
         } catch (error) {
@@ -481,19 +535,8 @@ export function prepareSync(
     mkdirSync(join(dir, ".github"), { recursive: true });
     writeFileSync(join(dir, CHECKPOINT), `${upstream}\n`);
     git(dir, "add", "--", "index.json", CHECKPOINT);
-    if (tree !== baseline) {
-        const paths: OverlayPath[] = changedPaths(dir, baseline, tree).map((path) => {
-            const oid = fileId(dir, baseline, path);
-            return {
-                path,
-                before: oid && readBlob(dir, oid).toString("base64"),
-                after: fileId(dir, tree, path),
-            };
-        });
-        writeFileSync(
-            join(dir, OVERLAY),
-            `${JSON.stringify({ format: 1, pulls: accepted, paths }, null, 4)}\n`,
-        );
+    if (overlay) {
+        writeFileSync(join(dir, OVERLAY), overlay);
         git(dir, "add", "--", OVERLAY);
     }
     tree = git(dir, "write-tree").trim();
@@ -580,7 +623,7 @@ function validateInContainer(dir: string, pocket: string, only?: string[]): bool
             "/entries",
             ...(only?.flatMap((entry) => ["--only", entry]) ?? []),
         ],
-        { encoding: "utf8", timeout: only ? 120_000 : 480_000, maxBuffer: 2 * 1024 * 1024 },
+        { encoding: "utf8", timeout: only ? PULL_TIMEOUT_MS : 360_000, maxBuffer: 2 * 1024 * 1024 },
     );
     if (result.error) spawnSync("docker", ["rm", "-f", name], { stdio: "ignore", timeout: 15_000 });
     // Extension output is diagnostic text, not GitHub Actions workflow commands.
@@ -649,6 +692,7 @@ async function run() {
             { upstream },
             {
                 open: pulls,
+                deadline: Date.now() + VALIDATION_BUDGET_MS,
                 validate: (candidate, only) =>
                     validateInContainer(candidate, resolve(pocket), only),
             },
@@ -663,11 +707,6 @@ async function run() {
     if (mode === "publish") {
         const token = process.env.GITHUB_TOKEN;
         if (!token) throw new Error("The publish step needs its GitHub token.");
-        if (JSON.stringify(await listOpenPulls()) !== JSON.stringify(pulls)) {
-            throw new Error(
-                "The open upstream pull requests changed after planning. Start a new run.",
-            );
-        }
         const accepted = parsePulls(JSON.parse(process.env.GALLERY_ACCEPTED!));
         if (
             accepted.some(
@@ -687,6 +726,17 @@ async function run() {
         );
         if (result.tree !== tree || JSON.stringify(result.accepted) !== JSON.stringify(accepted)) {
             throw new Error("The writer did not reproduce the validated pull requests and tree.");
+        }
+        const liveMain = git(dir, "ls-remote", "--exit-code", REMOTES.upstream, MAIN).split(
+            "\t",
+        )[0];
+        if (
+            liveMain !== upstream ||
+            JSON.stringify(await listOpenPulls()) !== JSON.stringify(pulls)
+        ) {
+            throw new Error(
+                "Upstream main or the open pull requests changed during the run. Start a new run.",
+            );
         }
         publishSync(dir, REMOTES.fork, { base, upstream, tree }, token);
         return;
