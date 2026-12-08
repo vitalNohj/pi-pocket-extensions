@@ -271,12 +271,13 @@ function overlayDelta(
     // The envelope has empty paths. Each record counts one extra byte for a separator.
     const envelope = Buffer.byteLength(JSON.stringify({ format: 1, pulls, paths: [] })) + 1;
     const edits = new Map<string, SizedPath | null>();
+    // Remove all changed paths from the size first; the order of replacements must not matter.
+    for (const path of changes) size -= paths.get(path)?.size ?? 0;
     for (const path of changes) {
         // Check both modes. A file/directory replacement cannot be undone with a file record.
         const oid = fileId(dir, baseline, path);
         const after = fileId(dir, tree, path);
         const old = paths.get(path);
-        size -= old?.size ?? 0;
         if (oid === after) {
             edits.set(path, null);
             continue;

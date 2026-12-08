@@ -145,8 +145,9 @@ function gallery(t: TestContext, initial = ["acme-clock"]) {
         git(dir, "push", "-q", "origin", `HEAD:${main}`);
         return revision;
     };
-    const pull = (number: number, edit: (dir: string) => void): Pull => {
+    const pull = (number: number, edit: (dir: string) => void, from?: string): Pull => {
         const dir = checkout("upstream");
+        if (from) git(dir, "checkout", "-q", "--detach", from);
         edit(dir);
         const revision = commit(dir, "Submit an upstream change");
         git(dir, "push", "-q", "origin", `+HEAD:refs/pull/${number}/head`);
@@ -906,3 +907,37 @@ test(
         assert.equal(readFileSync(asset(g.checkout()), "utf8"), "Unchanged asset\n");
     },
 );
+
+test("the rollback size check allows an earlier path to replace a larger later record", (t) => {
+    const g = gallery(t);
+    const z = "docs/z.md";
+    const a = "docs/a.md";
+    const middle = `\nkeep\nkeep\n${"x".repeat((OVERLAY_MAX_BYTES * 3) / 4 - 8192)}\nkeep\nkeep\n`;
+    const old = g.change("upstream", (dir) => {
+        writeFileSync(join(dir, z), `old first${middle}old last\n`);
+        writeFileSync(join(dir, a), "a".repeat(16_384));
+    });
+    const official = `new first${middle}new last\n`;
+    g.change("upstream", (dir) => writeFileSync(join(dir, z), official));
+    const first = g.pull(20, (dir) => {
+        writeFileSync(join(dir, z), `old first${middle}new last\n`);
+        g.entry(dir, "first-clock");
+    });
+    const second = g.pull(
+        21,
+        (dir) => {
+            writeFileSync(join(dir, z), official);
+            writeFileSync(join(dir, a), "New guide\n");
+            g.entry(dir, "second-clock");
+        },
+        old,
+    );
+    const plan = syncPulls(g, [first, second]);
+    assert.deepEqual(plan.skipped, []);
+    assert.deepEqual(plan.accepted, [first, second]);
+    assert.equal(forkFile(g, a), "New guide");
+    assert.equal(
+        git(g.remotes.fork, "rev-parse", `${main}:${z}`),
+        git(g.remotes.upstream, "rev-parse", `${main}:${z}`),
+    );
+});
