@@ -57,9 +57,9 @@ test("previous verdicts must come from an earlier sync on main", async (t) => {
         assert.ok(
             [`${actions}/runs/2/artifacts`, `${actions}/runs/1/artifacts`].includes(endpoint),
         );
-        assert.equal(url.searchParams.get("name"), "gallery-validation-v1");
+        assert.equal(url.searchParams.get("name"), "gallery-validation-v2");
         return json({
-            artifacts: [{ name: "gallery-validation-v1", expired: endpoint.includes("/2/") }],
+            artifacts: [{ name: "gallery-validation-v2", expired: endpoint.includes("/2/") }],
         });
     });
     assert.equal(await findVerdictRun("test-token", "4"), "1");

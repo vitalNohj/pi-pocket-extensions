@@ -594,8 +594,8 @@ function syncPulls(g: Gallery, open: Pull[], deadline?: number) {
     const planner = g.checkout();
     const plan = prepareSync(planner, g.remotes, head(planner), undefined, {
         open,
-        deadline,
         validate: (dir, only) => {
+            if (only && deadline !== undefined && Date.now() >= deadline) return "deferred";
             const result = run(
                 dir,
                 process.execPath,

@@ -54,6 +54,7 @@ eligible pull request. It runs those checks in fresh containers with no write ac
 It reports submissions that the run did not have time to validate. If this includes a submission
 already in the catalog at the same head, the run keeps the current catalog. A later run reuses
 results from this workflow only for identical validation inputs so it can finish deferred work.
+It runs the validator again when a result is 24 hours old.
 A separate job rebuilds the validated Git tree without loading extensions and checks that the
 source heads did not change. Both jobs take their tools and schemas from the trusted fork revision, not from the
 candidate checkout.

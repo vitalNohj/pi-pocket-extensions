@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { validationMemo } from "../scripts/sync-verdicts.ts";
+import { VERDICT_MAX_AGE_MS, validationMemo } from "../scripts/sync-verdicts.ts";
 
 test("validation progress survives an incomplete run only for identical inputs", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "gallery-verdicts-"));
@@ -43,5 +43,38 @@ test("validation progress survives an incomplete run only for identical inputs",
     assert.equal(
         complete.validate("entries-b", ["one-clock"], () => true),
         true,
+    );
+});
+
+test("reusing a pass does not extend its age or need time for a new check", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "gallery-verdict-age-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "verdicts.json");
+    let time = 1000;
+    const memo = () => validationMemo(file, "validator-a", () => time);
+    const first = memo();
+    assert.equal(
+        first.validate("entries-a", undefined, () => true),
+        true,
+    );
+    first.save(false);
+
+    time += VERDICT_MAX_AGE_MS - 1;
+    const reused = memo();
+    assert.equal(
+        reused.validate("entries-a", undefined, () => "deferred"),
+        true,
+    );
+    reused.save(false);
+
+    time++;
+    const expired = memo();
+    assert.equal(
+        expired.validate("entries-a", undefined, () => "deferred"),
+        "deferred",
+    );
+    assert.equal(
+        expired.validate("entries-a", undefined, () => false),
+        false,
     );
 });
