@@ -9,10 +9,12 @@ import {
     mkdirSync,
     mkdtempSync,
     readFileSync,
+    readdirSync,
     rmSync,
+    statSync,
     writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -86,6 +88,7 @@ type PullSync = {
     open: Pull[];
     validator: string;
     fetchBudgetMs?: number;
+    fetchPackMaxBytes?: number;
     fetchClock?: () => number;
     fetchCursor?: number;
     fetchPriorities?: FetchPriority[];
@@ -509,7 +512,32 @@ function mergeMain(dir: string, { base, upstream }: Heads, clean: string): strin
     return tree;
 }
 
-function fetchPullPack(dir: string, remote: string, wants: string[], blobs = false) {
+function temporaryPacks(dir: string): string[] {
+    try {
+        return readdirSync(dir, { withFileTypes: true })
+            .filter((entry) => entry.isFile() && /^tmp_(pack|idx|rev)_[a-z0-9]+$/i.test(entry.name))
+            .map((entry) => entry.name);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw error;
+    }
+}
+
+function fetchPullPack(
+    dir: string,
+    remote: string,
+    wants: string[],
+    blobs = false,
+    maxBytes = PULL_OBJECT_MAX_BYTES,
+) {
+    const packDir = git(
+        dir,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects/pack",
+    ).trim();
+    const before = new Set(temporaryPacks(packDir));
     // Git keeps the response packed instead of writing each object separately. Bound the pack,
     // indexer's memory and whole process group, including the transport and index-pack children.
     const result = spawnSync(
@@ -518,7 +546,7 @@ function fetchPullPack(dir: string, remote: string, wants: string[], blobs = fal
             `--kill-after=${PULL_FETCH_CLEANUP_SECONDS}s`,
             `${PULL_FETCH_SECONDS}s`,
             "prlimit",
-            `--fsize=${PULL_OBJECT_MAX_BYTES}`,
+            `--fsize=${maxBytes}`,
             "--as=1073741824",
             "--",
             "git",
@@ -549,8 +577,24 @@ function fetchPullPack(dir: string, remote: string, wants: string[], blobs = fal
             maxBuffer: GIT_MAX_BUFFER,
         },
     );
-    if (result.error) throw result.error;
+    let hitLimit = false;
+    for (const name of temporaryPacks(packDir)) {
+        if (before.has(name)) continue;
+        const temp = join(packDir, name);
+        // fetch-pack can report a generic indexer failure after SIGXFSZ. The partial pack left
+        // at the cap distinguishes a hard limit from a transport error, without parsing stderr.
+        hitLimit ||= (statSync(temp, { throwIfNoEntry: false })?.size ?? 0) >= maxBytes;
+        rmSync(temp, { force: true });
+    }
     if (result.status === 0) return;
+    if (
+        hitLimit ||
+        result.signal === "SIGXFSZ" ||
+        result.status === 128 + osConstants.signals.SIGXFSZ
+    ) {
+        throw new Refusal("packLimit", "The Git fetch pack exceeds its size limit.");
+    }
+    if (result.error) throw result.error;
     // timeout/prlimit could not start Git; this is a runner failure, not a submission refusal.
     if (result.status !== null && result.status >= 125 && result.status <= 127) {
         gitOutput(result, "fetch setup");
@@ -567,6 +611,7 @@ function pullFetcher(
     remote: string,
     budgetMs: number,
     clock = () => performance.now(),
+    maxBytes = PULL_OBJECT_MAX_BYTES,
 ): FetchObjects {
     // Charge both filtered head fetches and file fetches, but not local checks or validation.
     // The writer gets extra time to replay the validated subset on a different runner.
@@ -578,7 +623,7 @@ function pullFetcher(
         }
         const started = clock();
         try {
-            fetchPullPack(dir, remote, wants, blobs);
+            fetchPullPack(dir, remote, wants, blobs, maxBytes);
         } finally {
             remaining -= clock() - started;
         }
@@ -750,6 +795,7 @@ export function prepareSync(
         pullSync?.fetchBudgetMs ??
             (pullSync && "replay" in pullSync ? PUBLISH_FETCH_BUDGET_MS : VALIDATE_FETCH_BUDGET_MS),
         pullSync?.fetchClock,
+        pullSync?.fetchPackMaxBytes,
     );
     const accepted: Pull[] = [];
     const skipped: Skip[] = [];

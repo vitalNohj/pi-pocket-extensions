@@ -1033,6 +1033,42 @@ test("an unavailable head is not a rejection when another mirrored recheck is de
     assert.equal(plan.tree, undefined);
 });
 
+test("a hard pack limit cannot hold back an unrelated accepted head", (t) => {
+    const g = gallery(t);
+    const limited = g.pull(48, (dir) => {
+        // Use a small pack budget with ordinary fixture commits, not large files.
+        for (let revision = 1; revision <= 20; revision++) {
+            writeFileSync(join(dir, "README.md"), `Gallery overview, revision ${revision}\n`);
+            commit(dir, `Update the guide to revision ${revision}`);
+        }
+        g.entry(dir, "limited-clock");
+    });
+    const unresolved = g.pull(49, (dir) => g.entry(dir, "unresolved-clock"));
+    const added = g.pull(50, (dir) => g.entry(dir, "independent-clock"));
+    const first = g.checkout();
+    const published = prepareSync(first, g.remotes, head(first), undefined, {
+        open: [limited, unresolved],
+        validator: fixtureValidator,
+        validate: () => true,
+    });
+    assert.ok(published.tree);
+    publishSync(first, g.remotes.fork, { ...published, tree: published.tree });
+
+    const next = g.checkout();
+    const plan = prepareSync(next, g.remotes, head(next), undefined, {
+        open: [limited, unresolved, added],
+        validator: "b".repeat(64),
+        fetchPackMaxBytes: 2048,
+        validate: (_dir, only) => (only?.includes("unresolved-clock") ? "deferred" : true),
+    });
+    assert.deepEqual(plan.skipped, [
+        { number: limited.number, reason: "packLimit" },
+        { number: unresolved.number, reason: "deferred" },
+    ]);
+    assert.deepEqual(plan.accepted, [added]);
+    assert.ok(plan.tree);
+});
+
 test("a planned head cannot reserve a path if the writer did not publish it", (t) => {
     const g = gallery(t);
     const edit = (number: number, name: string) =>

@@ -10,6 +10,7 @@ export type Pull = { number: number; head: string };
 export const SKIP_REASONS = {
     scope: "Changes files outside the allowed catalog and Markdown scope, or uses an unsupported path or file type.",
     gitLimit: "Exceeds the history, output, or content limit for automatic review.",
+    packLimit: "The Git fetch pack exceeds its size limit.",
     fetch: "The sync could not fetch the pinned files within the Git fetch limits.",
     fetchDeferred: "Not fetched before the run reached its Git fetch time budget.",
     priorityDeferred:
