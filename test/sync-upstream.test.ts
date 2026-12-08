@@ -1033,6 +1033,34 @@ test("an unavailable head is not a rejection when another mirrored recheck is de
     assert.equal(plan.tree, undefined);
 });
 
+test("fetch cleanup leaves a separate operation's temporary pack alone", (t) => {
+    const g = gallery(t);
+    const pull = g.pull(51, (dir) => g.entry(dir, "new-clock"));
+    const dir = g.checkout();
+    const sharedPack = join(dir, ".git", "objects", "pack", "tmp_pack_neighbor");
+    const timeout = checked(run(dir, "sh", "-c", "command -v timeout"));
+    const bin = mkdtempSync(join(tmpdir(), "gallery-fetch-fixture-"));
+    t.after(() => rmSync(bin, { recursive: true, force: true }));
+    writeFileSync(
+        join(bin, "timeout"),
+        `#!/bin/sh\nprintf 'Other fetch\\n' > ${JSON.stringify(sharedPack)}\nexec ${JSON.stringify(timeout)} "$@"\n`,
+        { mode: 0o700 },
+    );
+    const savedPath = process.env.PATH!;
+    try {
+        process.env.PATH = `${bin}:${savedPath}`;
+        const plan = prepareSync(dir, g.remotes, head(dir), undefined, {
+            open: [pull],
+            validator: fixtureValidator,
+            validate: () => true,
+        });
+        assert.deepEqual(plan.accepted, [pull]);
+        assert.equal(readFileSync(sharedPack, "utf8"), "Other fetch\n");
+    } finally {
+        process.env.PATH = savedPath;
+    }
+});
+
 test("a hard pack limit cannot hold back an unrelated accepted head", (t) => {
     const g = gallery(t);
     const limited = g.pull(48, (dir) => {

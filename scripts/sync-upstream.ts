@@ -6,6 +6,7 @@ import {
     accessSync,
     appendFileSync,
     constants,
+    linkSync,
     mkdirSync,
     mkdtempSync,
     readFileSync,
@@ -83,7 +84,7 @@ type Heads = { base: string; upstream: string };
 export type Candidate = Heads & { tree: string };
 type Expected = { upstream: string; tree?: string };
 type Validation = (dir: string, only?: string[]) => ValidationResult;
-type FetchObjects = (wants: string[], blobs?: boolean) => void;
+type FetchObjects = (wants: string[], blobs?: boolean) => string | undefined;
 type PullSync = {
     open: Pull[];
     validator: string;
@@ -512,81 +513,32 @@ function mergeMain(dir: string, { base, upstream }: Heads, clean: string): strin
     return tree;
 }
 
-function temporaryPacks(dir: string): string[] {
-    try {
-        return readdirSync(dir, { withFileTypes: true })
-            .filter((entry) => entry.isFile() && /^tmp_(pack|idx|rev)_[a-z0-9]+$/i.test(entry.name))
-            .map((entry) => entry.name);
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-        throw error;
+function adoptFetchPacks(from: string, to: string) {
+    const names = readdirSync(from).filter((name) =>
+        /^pack-[a-f0-9]{40}\.(pack|idx|promisor|rev)$/.test(name),
+    );
+    // The index exposes the pack to Git readers. Publish it after the pack and promisor marker.
+    names.sort((a, b) => Number(a.endsWith(".idx")) - Number(b.endsWith(".idx")));
+    mkdirSync(to, { recursive: true });
+    for (const name of names) {
+        try {
+            linkSync(join(from, name), join(to, name));
+        } catch (error) {
+            // Another fetch can have installed the same content-addressed pack already.
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
     }
 }
 
-function fetchPullPack(
-    dir: string,
-    remote: string,
-    wants: string[],
-    blobs = false,
-    maxBytes = PULL_OBJECT_MAX_BYTES,
-) {
-    const packDir = git(
-        dir,
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "objects/pack",
-    ).trim();
-    const before = new Set(temporaryPacks(packDir));
-    // Git keeps the response packed instead of writing each object separately. Bound the pack,
-    // indexer's memory and whole process group, including the transport and index-pack children.
-    const result = spawnSync(
-        "timeout",
-        [
-            `--kill-after=${PULL_FETCH_CLEANUP_SECONDS}s`,
-            `${PULL_FETCH_SECONDS}s`,
-            "prlimit",
-            `--fsize=${maxBytes}`,
-            "--as=1073741824",
-            "--",
-            "git",
-            ...GIT_OPTIONS,
-            "-c",
-            "fetch.unpackLimit=1",
-            "-c",
-            "pack.threads=1",
-            "-c",
-            `remote.gallery-pulls.url=${remote}`,
-            "-c",
-            "remote.gallery-pulls.promisor=true",
-            ...(blobs ? ["-c", "fetch.negotiationAlgorithm=noop"] : []),
-            "fetch",
-            "--filter=blob:none",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--no-auto-maintenance",
-            "--no-write-fetch-head",
-            "--no-progress",
-            "gallery-pulls",
-            ...wants,
-        ],
-        {
-            cwd: dir,
-            env: { ...process.env, ...GIT_ENV },
-            encoding: "utf8",
-            maxBuffer: GIT_MAX_BUFFER,
-        },
-    );
-    let hitLimit = false;
-    for (const name of temporaryPacks(packDir)) {
-        if (before.has(name)) continue;
-        const temp = join(packDir, name);
-        // fetch-pack can report a generic indexer failure after SIGXFSZ. The partial pack left
-        // at the cap distinguishes a hard limit from a transport error, without parsing stderr.
-        hitLimit ||= (statSync(temp, { throwIfNoEntry: false })?.size ?? 0) >= maxBytes;
-        rmSync(temp, { force: true });
-    }
+function checkFetchResult(result: SpawnSyncReturns<string>, packDir: string, maxBytes: number) {
     if (result.status === 0) return;
+    // fetch-pack can report a generic indexer error after SIGXFSZ. Check only this fetch's
+    // own partial pack or index to distinguish a hard limit without parsing stderr.
+    const hitLimit = readdirSync(packDir).some(
+        (name) =>
+            /^tmp_(pack|idx|rev)_[a-z0-9]+$/i.test(name) &&
+            statSync(join(packDir, name)).size >= maxBytes,
+    );
     if (
         hitLimit ||
         result.signal === "SIGXFSZ" ||
@@ -606,9 +558,76 @@ function fetchPullPack(
     );
 }
 
+function fetchPullPack(
+    dir: string,
+    remote: string,
+    upstream: string,
+    wants: string[],
+    blobs = false,
+    maxBytes = PULL_OBJECT_MAX_BYTES,
+) {
+    const objects = git(dir, "rev-parse", "--path-format=absolute", "--git-path", "objects").trim();
+    // Use private Git metadata and objects, without a checkout. Read candidate objects via
+    // alternates, and keep partial packs and FETCH_HEAD out of the shared store.
+    const scratch = mkdtempSync(join(objects, "gallery-fetch-"));
+    const packDir = join(scratch, "objects/pack");
+    try {
+        git(dir, "init", "--bare", "--template=", "--quiet", scratch);
+        writeFileSync(join(scratch, "objects/info/alternates"), `${objects}\n`);
+        if (!blobs) git(scratch, "update-ref", "refs/heads/main", upstream);
+        // Keep the response packed, and bound the transport and indexer process group.
+        const result = spawnSync(
+            "timeout",
+            [
+                `--kill-after=${PULL_FETCH_CLEANUP_SECONDS}s`,
+                `${PULL_FETCH_SECONDS}s`,
+                "prlimit",
+                `--fsize=${maxBytes}`,
+                "--as=1073741824",
+                "--",
+                "git",
+                ...GIT_OPTIONS,
+                "-c",
+                "fetch.unpackLimit=1",
+                "-c",
+                "pack.threads=1",
+                "-c",
+                `remote.gallery-pulls.url=${remote}`,
+                "-c",
+                "remote.gallery-pulls.promisor=true",
+                ...(blobs ? ["-c", "fetch.negotiationAlgorithm=noop"] : []),
+                "fetch",
+                "--filter=blob:none",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-auto-maintenance",
+                ...(blobs ? ["--no-write-fetch-head"] : []),
+                "--no-progress",
+                "gallery-pulls",
+                ...wants,
+            ],
+            {
+                cwd: scratch,
+                env: { ...process.env, ...GIT_ENV },
+                encoding: "utf8",
+                maxBuffer: GIT_MAX_BUFFER,
+            },
+        );
+        checkFetchResult(result, packDir, maxBytes);
+        const head = blobs
+            ? undefined
+            : git(scratch, "rev-parse", "--verify", "FETCH_HEAD^{commit}").trim();
+        adoptFetchPacks(packDir, join(objects, "pack"));
+        return head;
+    } finally {
+        rmSync(scratch, { recursive: true, force: true });
+    }
+}
+
 function pullFetcher(
     dir: string,
     remote: string,
+    upstream: string,
     budgetMs: number,
     clock = () => performance.now(),
     maxBytes = PULL_OBJECT_MAX_BYTES,
@@ -623,17 +642,15 @@ function pullFetcher(
         }
         const started = clock();
         try {
-            fetchPullPack(dir, remote, wants, blobs, maxBytes);
+            return fetchPullPack(dir, remote, upstream, wants, blobs, maxBytes);
         } finally {
             remaining -= clock() - started;
         }
     };
 }
 
-function fetchPullHead(dir: string, fetchObjects: FetchObjects, { number, head }: Pull) {
-    const ref = `refs/gallery-pulls/${number}`;
-    fetchObjects([`+refs/pull/${number}/head:${ref}`]);
-    if (git(dir, "rev-parse", "--verify", `${ref}^{commit}`).trim() !== head) {
+function fetchPullHead(fetchObjects: FetchObjects, { number, head }: Pull) {
+    if (fetchObjects([`refs/pull/${number}/head`]) !== head) {
         throw new Error(`${pullUrl(number)} changed after planning. Start a new run.`);
     }
 }
@@ -792,6 +809,7 @@ export function prepareSync(
     const fetchObjects = pullFetcher(
         dir,
         remotes.upstream,
+        upstream,
         pullSync?.fetchBudgetMs ??
             (pullSync && "replay" in pullSync ? PUBLISH_FETCH_BUDGET_MS : VALIDATE_FETCH_BUDGET_MS),
         pullSync?.fetchClock,
@@ -829,7 +847,7 @@ export function prepareSync(
     const prepared = new Map<number, string | Refusal>();
     for (const pull of [...open.slice(start), ...open.slice(0, start)]) {
         try {
-            fetchPullHead(dir, fetchObjects, pull);
+            fetchPullHead(fetchObjects, pull);
             const ancestor = inspectPull(
                 dir,
                 fetchObjects,
