@@ -23,7 +23,10 @@ import {
     freshValidationTimeout,
     logValidationResult,
     prepareSync,
+    publishPlannedSync,
     publishSync,
+    readSyncState,
+    writeSyncState,
 } from "../scripts/sync-upstream.ts";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
@@ -574,6 +577,57 @@ test("if upstream main advances after planning, the writer refuses the changed s
     refuses(g, /Upstream main changed after planning/, () =>
         prepareSync(g.checkout(), g.remotes, candidate.base, candidate),
     );
+});
+
+test("the writer refuses an upstream advance during the final open-head query", async (t) => {
+    const g = gallery(t);
+    g.change("upstream", (dir) => g.entry(dir, "upstream-clock"));
+    const dir = g.checkout();
+    const plan = g.plan(dir);
+    assert.ok(plan.tree);
+    t.mock.method(globalThis, "fetch", async () => {
+        g.change("upstream", (checkout) => g.entry(checkout, "latest-clock"));
+        return Response.json([]);
+    });
+    await assert.rejects(
+        publishPlannedSync(dir, g.remotes, { ...plan, tree: plan.tree }, []),
+        /Upstream main or the open pull requests changed/,
+    );
+    assert.equal(head(g.remotes.fork), plan.base);
+});
+
+test("a large open-head or skip list is not passed in workflow environment variables", () => {
+    const workflow = readFileSync(join(repo, ".github/workflows/sync-upstream.yml"), "utf8");
+    assert.ok(
+        !/\bGALLERY_(PULLS|ACCEPTED|SKIPPED)\b/.test(workflow),
+        "Linux limits the size of a single environment entry; use a file for each list",
+    );
+});
+
+test("the file handoff keeps large lists and rejects changes to the validated bytes or base", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "gallery-handoff-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "gallery-sync.json");
+    const pulls = Array.from({ length: 2400 }, (_, i) => ({
+        number: i + 1,
+        head: (i + 1).toString(16).padStart(40, "0"),
+    }));
+    assert.ok(Buffer.byteLength(JSON.stringify(pulls)) > 128 * 1024);
+    const state = {
+        base: "a".repeat(40),
+        upstream: "b".repeat(40),
+        tree: "c".repeat(40),
+        validator: fixtureValidator,
+        pulls,
+        accepted: pulls.slice(0, 1),
+        skipped: pulls.slice(1).map(({ number }) => ({ number, reason: "scope" as const })),
+    };
+    const sha = writeSyncState(file, state);
+    assert.match(sha, /^[0-9a-f]{64}$/);
+    assert.deepEqual(readSyncState(file, sha, state.base), state);
+    assert.throws(() => readSyncState(file, sha, state.upstream), /different fork revision/);
+    writeFileSync(file, "\n", { flag: "a" });
+    assert.throws(() => readSyncState(file, sha, state.base), /handoff digest does not match/);
 });
 
 test("if main advances during validation, the writer leaves the new head intact", (t) => {

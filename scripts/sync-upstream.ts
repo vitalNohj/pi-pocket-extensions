@@ -82,6 +82,13 @@ export const VALIDATOR_IMAGE =
 type Remotes = typeof REMOTES;
 type Heads = { base: string; upstream: string };
 export type Candidate = Heads & { tree: string };
+type SyncState = Heads & {
+    pulls: Pull[];
+    accepted: Pull[];
+    skipped: Skip[];
+    tree?: string;
+    validator?: string;
+};
 type Expected = { upstream: string; tree?: string };
 type Validation = (dir: string, only?: string[]) => ValidationResult;
 type FetchObjects = (wants: string[], blobs?: boolean) => string | undefined;
@@ -1150,6 +1157,24 @@ export function publishSync(
     return commit;
 }
 
+export async function publishPlannedSync(
+    dir: string,
+    remotes: Remotes,
+    candidate: Candidate,
+    pulls: Pull[],
+    token?: string,
+): Promise<string> {
+    const livePulls = await listOpenPulls();
+    // Read main after the paginated query, immediately before the synchronous push.
+    const liveMain = git(dir, "ls-remote", "--exit-code", remotes.upstream, MAIN).split("\t")[0];
+    if (liveMain !== candidate.upstream || JSON.stringify(livePulls) !== JSON.stringify(pulls)) {
+        throw new Error(
+            "Upstream main or the open pull requests changed during the run. Start a new run.",
+        );
+    }
+    return publishSync(dir, remotes.fork, candidate, token);
+}
+
 export function freshValidationTimeout(only: string[] | undefined, remaining: number) {
     const timeout =
         only === undefined
@@ -1246,21 +1271,49 @@ function output(values: Record<string, string>) {
     );
 }
 
+// The runner passes only the digest in its environment, not the potentially large lists.
+export function writeSyncState(file: string, state: SyncState): string {
+    const bytes = Buffer.from(JSON.stringify(state));
+    writeFileSync(file, bytes);
+    return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function readSyncState(file: string, digest: string | undefined, base: string): SyncState {
+    const bytes = readFileSync(file);
+    if (createHash("sha256").update(bytes).digest("hex") !== digest) {
+        throw new Error("The sync handoff digest does not match the trusted workflow output.");
+    }
+    const state = JSON.parse(bytes.toString("utf8"));
+    if (state?.base !== base) throw new Error("The sync handoff is for a different fork revision.");
+    return {
+        base,
+        upstream: objectId(state.upstream, "planned upstream"),
+        pulls: parsePulls(state.pulls),
+        accepted: parsePulls(state.accepted),
+        skipped: parseSkips(state.skipped),
+        tree: state.tree === undefined ? undefined : objectId(state.tree, "validated tree"),
+        validator: state.validator === undefined ? undefined : validatorId(state.validator),
+    };
+}
+
 async function run() {
-    const [mode, checkout, pocket, verdictFile] = process.argv.slice(2);
+    const [mode, handoff, checkout, pocket, verdictFile] = process.argv.slice(2);
     if (process.env.GITHUB_REPOSITORY !== FORK || process.env.GITHUB_REF !== MAIN) {
         throw new Error(`The sync runs only on ${FORK} main.`);
     }
+    if (!handoff)
+        throw new Error("Use a sync handoff file with plan, validate, publish, or report.");
+    const base = objectId(process.env.GITHUB_SHA, "workflow base");
     if (mode === "report") {
         const token = process.env.GITHUB_TOKEN;
         if (!token) throw new Error("The issue reporter needs its GitHub token.");
-        await reportSkips(parseSkips(JSON.parse(process.env.GALLERY_SKIPPED || "[]")), token);
+        const { skipped } = readSyncState(handoff, process.env.GALLERY_STATE_SHA, base);
+        await reportSkips(skipped, token);
         return;
     }
     if (!checkout)
         throw new Error("Use plan, validate, or publish with a separate candidate checkout.");
     const dir = resolve(checkout);
-    const base = objectId(process.env.GITHUB_SHA, "workflow base");
     if (mode === "plan") {
         const { upstream } = fetchHeads(dir, REMOTES, base);
         const pulls = await listOpenPulls();
@@ -1282,9 +1335,15 @@ async function run() {
                 );
             }
         }
-        output({
+        const stateSha = writeSyncState(handoff, {
+            base,
             upstream,
-            pulls: JSON.stringify(pulls),
+            pulls,
+            accepted: [],
+            skipped: [],
+        });
+        output({
+            state_sha: stateSha,
             pocket_ref: ref,
             image: VALIDATOR_IMAGE,
             work: String(work),
@@ -1294,8 +1353,8 @@ async function run() {
         return;
     }
 
-    const upstream = objectId(process.env.GALLERY_UPSTREAM, "planned upstream");
-    const pulls = parsePulls(JSON.parse(process.env.GALLERY_PULLS!));
+    const state = readSyncState(handoff, process.env.GALLERY_STATE_SHA, base);
+    const { upstream, pulls } = state;
     if (mode === "validate" && pocket) {
         const pocketDir = resolve(pocket);
         const validator = createHash("sha256")
@@ -1354,49 +1413,36 @@ async function run() {
             result.fetchCursor,
             result.fetchPriorities,
         );
-        output({
-            tree: result.tree ?? "",
-            accepted: JSON.stringify(result.accepted),
-            skipped: JSON.stringify(result.skipped),
+        const stateSha = writeSyncState(handoff, {
+            ...state,
+            accepted: result.accepted!,
+            skipped: result.skipped!,
+            tree: result.tree,
             validator,
         });
+        output({ tree: result.tree ?? "", state_sha: stateSha });
         return;
     }
     if (mode === "publish") {
         const token = process.env.GITHUB_TOKEN;
         if (!token) throw new Error("The publish step needs its GitHub token.");
-        const accepted = parsePulls(JSON.parse(process.env.GALLERY_ACCEPTED!));
-        if (
-            accepted.some(
-                (pull) =>
-                    !pulls.some(({ number, head }) => number === pull.number && head === pull.head),
-            )
-        ) {
+        const { accepted, tree, validator } = state;
+        if (!tree || !validator) throw new Error("The handoff does not contain a validated tree.");
+        const plannedHeads = new Map(pulls.map(({ number, head }) => [number, head]));
+        if (accepted.some(({ number, head }) => plannedHeads.get(number) !== head)) {
             throw new Error("An accepted pull request is not in the trusted plan.");
         }
-        const tree = objectId(process.env.GALLERY_TREE, "validated tree");
         const result = prepareSync(
             dir,
             REMOTES,
             base,
             { upstream, tree },
-            { open: accepted, replay: true, validator: validatorId(process.env.GALLERY_VALIDATOR) },
+            { open: accepted, replay: true, validator },
         );
         if (result.tree !== tree || JSON.stringify(result.accepted) !== JSON.stringify(accepted)) {
             throw new Error("The writer did not reproduce the validated pull requests and tree.");
         }
-        const liveMain = git(dir, "ls-remote", "--exit-code", REMOTES.upstream, MAIN).split(
-            "\t",
-        )[0];
-        if (
-            liveMain !== upstream ||
-            JSON.stringify(await listOpenPulls()) !== JSON.stringify(pulls)
-        ) {
-            throw new Error(
-                "Upstream main or the open pull requests changed during the run. Start a new run.",
-            );
-        }
-        publishSync(dir, REMOTES.fork, { base, upstream, tree }, token);
+        await publishPlannedSync(dir, REMOTES, { base, upstream, tree }, pulls, token);
         return;
     }
     throw new Error("Use plan, validate, publish, or report.");
