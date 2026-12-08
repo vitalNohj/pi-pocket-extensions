@@ -604,6 +604,13 @@ test("a large open-head or skip list is not passed in workflow environment varia
     );
 });
 
+test("the handoff requests retention for GitHub's 30-day job retry window", () => {
+    const workflow = readFileSync(join(repo, ".github/workflows/sync-upstream.yml"), "utf8");
+    const upload =
+        workflow.split("- name: Save the handoff for this run")[1]?.split("- name:")[0] ?? "";
+    assert.match(upload, /^ +retention-days: 30$/m);
+});
+
 test("the file handoff keeps large lists and rejects changes to the validated bytes or base", (t) => {
     const dir = mkdtempSync(join(tmpdir(), "gallery-handoff-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));

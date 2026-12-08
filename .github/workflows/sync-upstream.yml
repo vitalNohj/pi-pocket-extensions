@@ -102,7 +102,8 @@ jobs:
                   name: gallery-sync-${{ github.run_attempt }}
                   path: ${{ runner.temp }}/gallery-sync.json
                   if-no-files-found: error
-                  retention-days: 1
+                  # Keep the handoff for job retries, within the repository retention policy.
+                  retention-days: 30
 
             - name: Save verdicts for the next sync
               if: steps.plan.outputs.work == 'true'
