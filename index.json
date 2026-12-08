@@ -856,6 +856,52 @@
             }
         },
         {
+            "name": "openai-web-search",
+            "title": "OpenAI Web Search",
+            "description": "An independent Pi Pocket extension to search the web and read public pages. Searches send your query and API key to the search server you configure (use a trusted HTTPS URL), or your query, ChatGPT access token, and account ID to chatgpt.com. Page reads use Pi Pocket's experimental public fetch API without credentials. On load, the module reads up to 256 bytes of extensions/web-search.ts and checks for the previous drop-in filename. It stops if it finds an older copy.",
+            "tags": [
+                "web",
+                "search",
+                "fetch"
+            ],
+            "author": {
+                "name": "Nohj",
+                "github": "vitalNohj"
+            },
+            "version": "1.0.0",
+            "source": {
+                "repo": "vitalNohj/codex-lb",
+                "commit": "6daf209caa120b683a63f78c5b5487f29d9c937c",
+                "path": "integrations/pi-pocket/web-search"
+            },
+            "files": [
+                {
+                    "name": "openai-web-search.ts",
+                    "sha256": "ab62316c363a7ad3fcbc74f24b244077fcb43d9489f7a4ccaca5c55149d60261",
+                    "size": 17501
+                }
+            ],
+            "pocketApi": 2,
+            "minPocket": "0.28.0",
+            "declares": {
+                "extensions": [
+                    "openai-web-search"
+                ],
+                "tools": [
+                    "openai_web_search",
+                    "openai_web_fetch"
+                ],
+                "readOnlyTools": [],
+                "hooks": [],
+                "sections": [],
+                "wraps": [],
+                "routes": [],
+                "client": null,
+                "access": "owner"
+            },
+            "revoked": []
+        },
+        {
             "name": "personas",
             "title": "Pi Pocket Personas",
             "description": "Personas are saved system-prompt instructions for Pi Pocket. Choose one for a session — a terse reviewer, a patient teacher, a teammate who follows your house rules — and Pi follows it from the next request. Edit them on a page, pick one from the message box or status line, and set a default for new sessions. A session can have one, or none; the text is added to Pi's system prompt for that session only.",
