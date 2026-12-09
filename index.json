@@ -476,6 +476,53 @@
             "revoked": []
         },
         {
+            "name": "chatgpt-images",
+            "title": "ChatGPT Images",
+            "description": "Owner-only GPT Image 2 requests via local codex/timeout and the same ChatGPT subscription; configure the text model once. Reads Pi agentDir/auth.json and CODEX_HOME auth/config/AGENTS/skills; native system policy may add files. Sends auth, quota/client metadata and visual/global-instruction prompts to chatgpt.com, auth.openai.com and service-discovered HTTPS workspace backends. Writes CODEX_HOME images/auth/cache/state/logs. No API key/paid fallback. Experimental settings/roleOf; Linux/Pocket0.28.2/Codex0.169.0. Full permissions below.",
+            "tags": [
+                "images",
+                "chatgpt",
+                "codex"
+            ],
+            "author": {
+                "name": "Meydjer Luzzoli",
+                "github": "meydjer"
+            },
+            "version": "1.2.0",
+            "source": {
+                "repo": "meydjer/pi-pocket-chatgpt-images",
+                "commit": "cd419d9a18b98a421db8bd1040b0669399dde747",
+                "path": ""
+            },
+            "files": [
+                {
+                    "name": "chatgpt-images.ts",
+                    "sha256": "697772a25f6de91630f21d8fe30cef5b6368dad77389512053a4a5348545b480",
+                    "size": 49239
+                }
+            ],
+            "pocketApi": 2,
+            "minPocket": "0.28.2",
+            "declares": {
+                "extensions": [
+                    "chatgpt-images"
+                ],
+                "tools": [
+                    "chatgpt_image"
+                ],
+                "readOnlyTools": [],
+                "hooks": [],
+                "sections": [],
+                "wraps": [],
+                "routes": [],
+                "client": null,
+                "access": "owner",
+                "commands": [
+                    "global chatgpt-images"
+                ]
+            }
+        },
+        {
             "kind": "theme",
             "name": "claude-code",
             "title": "Claude Code",
@@ -902,6 +949,60 @@
             "revoked": []
         },
         {
+            "name": "pc-status",
+            "title": "PC status",
+            "description": "PC status: a page on the rail with this computer's CPU, memory, GPU, and how steady its internet link is (macOS). While a tab has the page open, the server samples every 2 seconds with fixed commands: vm_stat, sysctl, ioreg, ping -c 1 to 1.1.1.1 (one ICMP packet, no data of yours), and optionally sudo -n /usr/bin/powermetrics, which runs only if you added a passwordless sudoers line for exactly that command. It reads no files, has no other network use, and stores nothing.",
+            "tags": [
+                "system",
+                "cpu",
+                "gpu",
+                "memory",
+                "network",
+                "macos"
+            ],
+            "author": {
+                "name": "Haichiu",
+                "github": "Haichiu"
+            },
+            "version": "1.0.0",
+            "source": {
+                "repo": "Haichiu/pocket-pc-status",
+                "commit": "d52d52d44eb93e01bb75aeabb5573e72127edc1b"
+            },
+            "files": [
+                {
+                    "name": "pc-status.ts",
+                    "sha256": "dd21d41310833d2a5a6ab741a0a1885a0a156ed5ff229b82c4ca0a7378b909ca",
+                    "size": 6894
+                },
+                {
+                    "name": "pc-status/index.js",
+                    "sha256": "93fd68575c94f980efe0106280dd5778636ec7443488577167db7e55eae2d3c6",
+                    "size": 13699
+                },
+                {
+                    "name": "pc-status/look.css",
+                    "sha256": "e4b9a76d789f2e939adf3a340d4ac32c030051a7a75e569ff0ae32c32618eba0",
+                    "size": 6545
+                }
+            ],
+            "pocketApi": 1,
+            "minPocket": "0.14.0",
+            "declares": {
+                "extensions": [],
+                "tools": [],
+                "readOnlyTools": [],
+                "hooks": [],
+                "sections": [],
+                "wraps": [],
+                "routes": [
+                    "GET status"
+                ],
+                "client": "owner",
+                "access": "owner"
+            }
+        },
+        {
             "name": "personas",
             "title": "Pi Pocket Personas",
             "description": "Personas are saved system-prompt instructions for Pi Pocket. Choose one for a session — a terse reviewer, a patient teacher, a teammate who follows your house rules — and Pi follows it from the next request. Edit them on a page, pick one from the message box or status line, and set a default for new sessions. A session can have one, or none; the text is added to Pi's system prompt for that session only.",
@@ -1011,6 +1112,76 @@
             ],
             "themeApi": 1,
             "minPocket": "0.14.0"
+        },
+        {
+            "name": "pipelines",
+            "title": "Pipelines",
+            "description": "Pipelines: visually build durable LLM workflows and run them on Pi. Adds a Pipelines page on the rail where you drag nodes (Input, LLM call, Agent, Prompt, Shell, Code, Branch, Loop, Approval, Sub-pipeline, Output), connect them (fan-out, fan-in, conditional branches), save, and run. Runs are durable: graphs and run state live in documents, and each run is a durable task that checkpoints after every batch of nodes, so a server restart resumes it. LLM nodes call a model (the session's, or one the owner allows for subagents); Agent nodes start a real Pi sub-session with its own tools and transcr",
+            "tags": [
+                "workflows",
+                "agents",
+                "llm",
+                "automation",
+                "canvas"
+            ],
+            "author": {
+                "name": "stilllostinla",
+                "github": "stilllostinla"
+            },
+            "version": "0.1.0",
+            "source": {
+                "repo": "stilllostinla/pi-pocket-pipelines",
+                "commit": "3c7b38c7026e326dcef25962f07254657e4a4cd1",
+                "path": ""
+            },
+            "files": [
+                {
+                    "name": "pipelines.ts",
+                    "sha256": "b2b32e839e8ec704d488d56228504c45d3c9e2319cd2281606b49d26056dcdb6",
+                    "size": 108981
+                },
+                {
+                    "name": "pipelines/index.js",
+                    "sha256": "a356da862211352fcf7aade4f74cdef0f0e61e5f7130532249fce45aac6fb345",
+                    "size": 47579
+                },
+                {
+                    "name": "pipelines/style.css",
+                    "sha256": "cb33f1ae9e0f543151efb88c4102ab83a8103eefb8bb3ba90ccf8f2b9dbe3937",
+                    "size": 2734
+                }
+            ],
+            "pocketApi": 2,
+            "minPocket": "0.22.0",
+            "declares": {
+                "extensions": [
+                    "pipelines"
+                ],
+                "tools": [
+                    "pipe_list",
+                    "pipe_put",
+                    "pipe_get",
+                    "pipe_run",
+                    "pipe_status",
+                    "pipe_stop"
+                ],
+                "readOnlyTools": [],
+                "hooks": [],
+                "sections": [],
+                "wraps": [],
+                "routes": [
+                    "GET defs",
+                    "POST defs",
+                    "POST defs/delete",
+                    "GET runs",
+                    "GET sessions",
+                    "GET meta",
+                    "POST runs/stop",
+                    "POST runs/:source"
+                ],
+                "client": "owner",
+                "access": "owner"
+            }
         },
         {
             "name": "ponytail",
@@ -1188,6 +1359,90 @@
                 "commands": []
             },
             "revoked": []
+        },
+        {
+            "name": "resource-queue",
+            "title": "Resource queue",
+            "description": "Monitor memory, CPU load, I/O wait, data-disk space, and top Linux processes. Pause tool calls across sessions and stagger waiting admissions with a configurable resume delay. Reads /proc/stat and per-process stat, status, and io counters; never command arguments. Uses the experimental linked-session, settings, and browser status APIs. No external network calls.",
+            "tags": [
+                "resources",
+                "monitoring",
+                "queue",
+                "linux"
+            ],
+            "author": {
+                "name": "hype-armor",
+                "github": "hype-armor"
+            },
+            "version": "1.1.2",
+            "source": {
+                "repo": "hype-armor/pi-pocket-resource-queue",
+                "commit": "f9345547788c2a79de1e0c44351c9b48cd0e70aa"
+            },
+            "files": [
+                {
+                    "name": "resource-queue.ts",
+                    "size": 25738,
+                    "sha256": "d5c5ab716594340f7063beba66fb08d09b474005361b722750dc015204d15b36"
+                },
+                {
+                    "name": "resource-queue/index.js",
+                    "size": 17904,
+                    "sha256": "903cb9a5f16fb4ced147503cd29b71e11fc41a16e52b2910a335bc214421d9e0"
+                },
+                {
+                    "name": "resource-queue/lib/processes.ts",
+                    "size": 4705,
+                    "sha256": "291ea41c4777ad3abffab9172b57ff3928c0c42da4ca236f851a4d3aae5a336f"
+                },
+                {
+                    "name": "resource-queue/lib/resume-gate.ts",
+                    "size": 1284,
+                    "sha256": "291a7c76c3ebd0f5b5fed470fc7d6070517dc24847b27ffacdd0c8d18d8e9890"
+                },
+                {
+                    "name": "resource-queue/processes.css",
+                    "size": 827,
+                    "sha256": "adcc26ecc0ece3389986f31706fb2c6c168c6e3fe2324aa375742420ec9826aa"
+                },
+                {
+                    "name": "resource-queue/rail-status.css",
+                    "size": 752,
+                    "sha256": "f51deedf32c8e5687ba8fa9d44f4ce8eb43d371b823d958342e7e72a5d740cbd"
+                },
+                {
+                    "name": "resource-queue/resource-queue.css",
+                    "size": 6229,
+                    "sha256": "1eb71d47962cdfda0d109c02564a6ccf14212b072d18fed1e89043db9ca75536"
+                }
+            ],
+            "pocketApi": 2,
+            "minPocket": "0.22.0",
+            "declares": {
+                "extensions": [
+                    "resource-queue"
+                ],
+                "tools": [
+                    "resource_queue_start"
+                ],
+                "readOnlyTools": [],
+                "hooks": [
+                    "beforeTool"
+                ],
+                "sections": [
+                    "resource-queue-guidance"
+                ],
+                "wraps": [],
+                "routes": [
+                    "GET status"
+                ],
+                "client": "owner",
+                "access": "owner",
+                "commands": [
+                    "conversation resource-queue-status",
+                    "conversation resource-queue-cancel"
+                ]
+            }
         },
         {
             "name": "secrets",
