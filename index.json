@@ -198,6 +198,139 @@
             "revoked": []
         },
         {
+            "name": "billion-context-pi-pocket",
+            "title": "Billion Context",
+            "description": "Billion context for Pi Pocket. Summarizes, searches and restores chat history. The owner installs SHA-512-pinned billion-context-pi 0.1.83-pocket.1 from github.com via release-assets.githubusercontent.com (about 5 MB on disk). Checks public updates at api.github.com and raw.githubusercontent.com. No chat data or credentials go to these hosts. Saves the runtime, checkpoints and chat settings in Pocket data. Reads Pi ACP settings and prompt packs. Optional experimental Pi session import reads ACP sidecars. Writes ACP logs and exports restored text to temporary or cache folders.",
+            "tags": [
+                "context",
+                "compression",
+                "history"
+            ],
+            "author": {
+                "name": "Nohj",
+                "github": "vitalNohj"
+            },
+            "version": "0.1.83-pocket.1",
+            "source": {
+                "repo": "vitalNohj/billion-context-pi-pocket",
+                "commit": "4bd3c9ad421f0455aa6d985ba24e3d0a566c005b",
+                "path": ""
+            },
+            "files": [
+                {
+                    "name": "billion-context-pi-pocket.ts",
+                    "sha256": "e8d127653fff90b6e04e431ad576854a631b665ecf6327789b23ee246066dbb2",
+                    "size": 39664
+                },
+                {
+                    "name": "billion-context-pi-pocket/BCP-LICENSE.txt",
+                    "sha256": "5760794bfa6f4acdbc51de6022e7038c7041ee6e79e71234944c69293d272695",
+                    "size": 1068
+                },
+                {
+                    "name": "billion-context-pi-pocket/THIRD-PARTY-NOTICES.txt",
+                    "sha256": "b8a40f20199969ab94f85f4fdf6ad7750a19943df6f53a186b4aabb345ed35d7",
+                    "size": 9882
+                },
+                {
+                    "name": "billion-context-pi-pocket/bridge.ts",
+                    "sha256": "44ab455a1c5cb683492017b0758bc4fe8b6b09ba571bec11880d23780bdf2612",
+                    "size": 36610
+                },
+                {
+                    "name": "billion-context-pi-pocket/context.mjs",
+                    "sha256": "d86af178abcc23354b4f518d4b92566a4713142ca501fe9c9e1ef3f78e833e0e",
+                    "size": 24025
+                },
+                {
+                    "name": "billion-context-pi-pocket/identity.mjs",
+                    "sha256": "887c6ed9a5ef1bad35772f86f08922f5623110b6ad6f721afcefdccaf3afa3c6",
+                    "size": 14096
+                },
+                {
+                    "name": "billion-context-pi-pocket/index.js",
+                    "sha256": "c9c031d2e0cca5192f07024dafb04edcbd366793ddca663d344acfcf9842eacc",
+                    "size": 16440
+                },
+                {
+                    "name": "billion-context-pi-pocket/runtime-lock.json",
+                    "sha256": "3338f9ddac2047bbfbd971d276b227acd680659533f8745ef1f8ffc1df3eb5ba",
+                    "size": 1628
+                },
+                {
+                    "name": "billion-context-pi-pocket/runtime.mjs",
+                    "sha256": "d0d0e6e8d2283a161bae2e9a764a5f37111662ad7bdd68877ad1178f17a83094",
+                    "size": 45098
+                },
+                {
+                    "name": "billion-context-pi-pocket/selection.mjs",
+                    "sha256": "59a8229d69a8c942f50ec15c660096334d4e228159cf1a05137b8634373ab0df",
+                    "size": 8105
+                },
+                {
+                    "name": "billion-context-pi-pocket/style.css",
+                    "sha256": "eadae3a8b635916c44c198d0ece674b3855ebd0104619c412452812d2e31ff90",
+                    "size": 3550
+                },
+                {
+                    "name": "billion-context-pi-pocket/tool-contract.json",
+                    "sha256": "a3143723c2fbe0aae507b09344579c7c69fa44822795af89e90a370bc6228dfe",
+                    "size": 8462
+                },
+                {
+                    "name": "billion-context-pi-pocket/updates.mjs",
+                    "sha256": "5cfd2db1f360d2ad9759e125a8d3e7a08f8da8132dea84385379b3a0a1ca897a",
+                    "size": 7381
+                },
+                {
+                    "name": "billion-context-pi-pocket/verify-runtime.mjs",
+                    "sha256": "567961b25a48b795247cf3c39e2261c21de2570ad90eda13dc5a2e44a091ebfb",
+                    "size": 1007
+                }
+            ],
+            "pocketApi": 1,
+            "minPocket": "0.27.0",
+            "declares": {
+                "extensions": [
+                    "billion-context-pi"
+                ],
+                "tools": [
+                    "compress",
+                    "decompress",
+                    "search_context",
+                    "acp_status",
+                    "acp_cache"
+                ],
+                "readOnlyTools": [],
+                "hooks": [
+                    "beforeRequest",
+                    "afterResponse",
+                    "beforeTool",
+                    "afterTool",
+                    "beforeCompact"
+                ],
+                "sections": [
+                    "billion_context"
+                ],
+                "wraps": [],
+                "routes": [
+                    "POST updates/check",
+                    "POST updates/request",
+                    "POST updates/handled",
+                    "GET status",
+                    "GET status/:source",
+                    "GET licenses",
+                    "POST runtime/install",
+                    "POST runtime/repair",
+                    "POST runtime/uninstall",
+                    "POST session/:source"
+                ],
+                "client": "owner",
+                "access": "owner"
+            },
+            "revoked": []
+        },
+        {
             "kind": "theme",
             "name": "blueprint",
             "title": "Blueprint",
