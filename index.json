@@ -903,6 +903,52 @@
             }
         },
         {
+            "name": "openai-image",
+            "title": "OpenAI Image",
+            "description": "Generate and edit images with your ChatGPT sign-in or an image server. Each call sends the prompt and any input images or mask to Codex LB or another configured server with its API key. Use a trusted HTTPS URL. If the URL or key is missing, it sends them to chatgpt.com with your ChatGPT access token and account ID. Pi may refresh the sign-in at auth.openai.com. Edits can read absolute image paths. Results go to chat and the session's images folder. On load it reads up to 256 bytes per other extension .ts file to detect copies. Uses Pi Pocket's experimental extension settings API.",
+            "tags": [
+                "image",
+                "generation",
+                "editing"
+            ],
+            "author": {
+                "name": "Nohj",
+                "github": "vitalNohj"
+            },
+            "version": "1.0.0",
+            "source": {
+                "repo": "vitalNohj/codex-lb",
+                "commit": "7a7eff061456e13c6976a5ce41d4b35133911eb9",
+                "path": "integrations/pi-pocket/openai-image"
+            },
+            "files": [
+                {
+                    "name": "openai-image.ts",
+                    "sha256": "8b026e127629a106c47f06b3a1dd71312a52acf6e42fde8b33cc4e38f9d1f721",
+                    "size": 35836
+                }
+            ],
+            "pocketApi": 2,
+            "minPocket": "0.28.0",
+            "declares": {
+                "extensions": [
+                    "openai-image"
+                ],
+                "tools": [
+                    "openai_generate_image",
+                    "openai_edit_image"
+                ],
+                "readOnlyTools": [],
+                "hooks": [],
+                "sections": [],
+                "wraps": [],
+                "routes": [],
+                "client": null,
+                "access": "owner"
+            },
+            "revoked": []
+        },
+        {
             "name": "openai-web-search",
             "title": "OpenAI Web Search",
             "description": "An independent Pi Pocket extension to search the web and read public pages. Searches send your query and API key to the search server you configure (use a trusted HTTPS URL), or your query, ChatGPT access token, and account ID to chatgpt.com. Page reads use Pi Pocket's experimental public fetch API without credentials. On load, the module reads up to 256 bytes of extensions/web-search.ts and checks for the previous drop-in filename. It stops if it finds an older copy.",
