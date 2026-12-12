@@ -1,23 +1,23 @@
 {
     "name": "openai-image",
     "title": "OpenAI Image",
-    "description": "Generate and edit images with your ChatGPT sign-in or an image server. Each call sends the prompt and any input images or mask to Codex LB or another configured server with its API key. Use a trusted HTTPS URL. If the URL or key is missing, it sends them to chatgpt.com with your ChatGPT access token and account ID. Pi may refresh the sign-in at auth.openai.com. Edits can read absolute image paths. Results go to chat and the session's images folder. On load it reads up to 256 bytes per other extension .ts file to detect copies. Uses Pi Pocket's experimental extension settings API.",
+    "description": "Generate and edit images with ChatGPT sign-in or an image server. Calls send prompts and input images or masks to the configured server with its API key; use a trusted HTTPS URL. If the URL or key is missing, calls use chatgpt.com with your access token and account ID. Pi may refresh sign-in at auth.openai.com. Edits can read absolute paths. Results go to chat and the session's images folder. Adds image guidance to the agent prompt. On load it reads up to 256 bytes per other extension .ts file to detect copies. Uses Pi Pocket's experimental extension settings API.",
     "tags": ["image", "generation", "editing"],
     "author": {
         "name": "Nohj",
         "github": "vitalNohj"
     },
-    "version": "1.0.0",
+    "version": "1.1.0",
     "source": {
         "repo": "vitalNohj/codex-lb",
-        "commit": "7a7eff061456e13c6976a5ce41d4b35133911eb9",
+        "commit": "b50de686034c32af93c969fba030e739b03c66a9",
         "path": "integrations/pi-pocket/openai-image"
     },
     "files": [
         {
             "name": "openai-image.ts",
-            "sha256": "8b026e127629a106c47f06b3a1dd71312a52acf6e42fde8b33cc4e38f9d1f721",
-            "size": 35836
+            "sha256": "71e72356afe9cf73fe614f754eb7cc4e76d2e4e55757e5b96f6c1f66a533024d",
+            "size": 40249
         }
     ],
     "pocketApi": 2,
@@ -27,7 +27,7 @@
         "tools": ["openai_generate_image", "openai_edit_image"],
         "readOnlyTools": [],
         "hooks": [],
-        "sections": [],
+        "sections": ["openai_image_guide"],
         "wraps": [],
         "routes": [],
         "client": null,
