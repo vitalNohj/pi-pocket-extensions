@@ -7,17 +7,17 @@
         "name": "Nohj",
         "github": "vitalNohj"
     },
-    "version": "1.0.0",
+    "version": "1.1.0",
     "source": {
         "repo": "vitalNohj/codex-lb",
-        "commit": "6daf209caa120b683a63f78c5b5487f29d9c937c",
+        "commit": "b50de686034c32af93c969fba030e739b03c66a9",
         "path": "integrations/pi-pocket/web-search"
     },
     "files": [
         {
             "name": "openai-web-search.ts",
-            "sha256": "ab62316c363a7ad3fcbc74f24b244077fcb43d9489f7a4ccaca5c55149d60261",
-            "size": 17501
+            "sha256": "13fbbfd705b3deac56059db73fa1dddf9d087912b0aacc34434db05b205c0a09",
+            "size": 17620
         }
     ],
     "pocketApi": 2,
