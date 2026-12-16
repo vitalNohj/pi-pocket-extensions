@@ -1886,6 +1886,99 @@
             "revoked": []
         },
         {
+            "name": "voice-call",
+            "title": "Voice Call",
+            "description": "Talk with Pi by voice, hands free, in the open session. A talker model (the session's, or the Talker model setting) hears the call's words and answers aloud; it sends your requests to Pi as your messages, or stops its run, only while the grant from your Start call tap is open. Mic only in a call; no audio kept. Browser dictation may send audio to Google or Microsoft. After the owner taps Set up, pinned engines (up to 294 MB) download from cdn.jsdelivr.net and huggingface.co to Pocket data voice-call/ and the browser cache. Needs vitalNohj Pi Pocket 0.34.0+.",
+            "tags": [
+                "voice",
+                "call",
+                "speech",
+                "hands-free",
+                "experimental"
+            ],
+            "author": {
+                "name": "Nohj",
+                "github": "vitalNohj"
+            },
+            "version": "0.1.0",
+            "source": {
+                "repo": "vitalNohj/pi-pocket-voice-call",
+                "commit": "daf73d4d2290a9c86c164eaf84ea725aca83695f",
+                "path": ""
+            },
+            "files": [
+                {
+                    "name": "voice-call.ts",
+                    "sha256": "1da49246feaadbacc0e0f433b57c5dde4787189a3b11d422a98cf0014e9b0a32",
+                    "size": 15320
+                },
+                {
+                    "name": "voice-call/capture.js",
+                    "sha256": "20499d5634461e9383365bee382d4b5b875917722d98e0bc94165690aee7f176",
+                    "size": 1688
+                },
+                {
+                    "name": "voice-call/engines.js",
+                    "sha256": "25d800adb95b5931fd09cacfa13c79b910c71ce7909ff1f0f7dcbd935e749a03",
+                    "size": 1995
+                },
+                {
+                    "name": "voice-call/index.js",
+                    "sha256": "9569421a1125b058bbcb8a44028afc3986de97549455eaa9e329dea39c5f7590",
+                    "size": 44186
+                },
+                {
+                    "name": "voice-call/listen-worker.js",
+                    "sha256": "05787c141d977f461c4e269ac0fac1a5db5ba25da05714fa4e91130aedb7a0c0",
+                    "size": 8187
+                },
+                {
+                    "name": "voice-call/manifest.json",
+                    "sha256": "c1ac73ffcd0eee1e5068392d588e4b0675a1e8f40457e48fe26d71d7c4fb0939",
+                    "size": 13621
+                },
+                {
+                    "name": "voice-call/runtime.js",
+                    "sha256": "a710d9343665fabea92dcd9b82535e304ae6d54d34ff926665fa7ab2e514fcf3",
+                    "size": 5452
+                },
+                {
+                    "name": "voice-call/speak-worker.js",
+                    "sha256": "ca1926534c6e5bb96c9cab80c4857a6f343d17afe04df037f496cdf6bd43a745",
+                    "size": 11196
+                },
+                {
+                    "name": "voice-call/style.css",
+                    "sha256": "787be13a1435d076470c4b44160f1638d86c331f989eedd774bc9612dc45fdea",
+                    "size": 1130
+                }
+            ],
+            "pocketApi": 1,
+            "minPocket": "0.34.0",
+            "declares": {
+                "extensions": [
+                    "voice-call"
+                ],
+                "tools": [],
+                "readOnlyTools": [],
+                "hooks": [
+                    "afterResponse"
+                ],
+                "sections": [],
+                "wraps": [],
+                "routes": [
+                    "GET status",
+                    "POST setup",
+                    "POST remove",
+                    "GET file/:pack/:index",
+                    "POST talk/:source"
+                ],
+                "client": "steer",
+                "access": "steer"
+            },
+            "revoked": []
+        },
+        {
             "name": "voice-message",
             "title": "Voice message",
             "description": "Dictate a message: words appear while you speak and a full pass corrects them when you stop; nothing is sent automatically and your edits are never overwritten. Mistral engines send audio to api.mistral.ai (Voxtral Realtime 3, then Mini Transcribe 3; key only on the server from MISTRAL_API_KEY or Pi's mistral auth.json entry). Local Whisper keeps audio on the server; its first use installs pinned packages from PyPI with enforced hashes and the revision-pinned Whisper small model from huggingface.co, ~900 MB. Engine and language (auto by default) are chosen on the Audio settings page.",
